@@ -775,3 +775,1648 @@ Chat 历史去重场景：用户连续发送相同 prompt，可用类似**排序
 
 ---
 
+### 📅 2026-06-23（Day 3）
+
+---
+
+## 【前端核心八股】JavaScript 闭包、作用域链与原型链
+
+### 核心简述
+
+**闭包（Closure）** 是函数与其**词法作用域**的绑定关系——函数在定义时就"记住"了外层变量，即使外层函数已执行完毕，内层函数仍能访问这些变量。V8 实现上，闭包变量存储在 **Context（作用域链节点）** 或 **HeapObject** 中，而非栈帧（栈帧在函数 return 后弹出）。
+
+**作用域链查找顺序：** 当前执行上下文 → 外层函数 Context → ... → 全局对象。`let/const` 形成**块级作用域**（TDZ 保护），`var` 仅函数级提升。
+
+**原型链（Prototype Chain）** 是 JS 实现"继承"的唯一机制：
+
+```
+obj.__proto__ === Constructor.prototype
+Constructor.prototype.__proto__ === Object.prototype
+Object.prototype.__proto__ === null
+```
+
+属性查找：先在对象自身 `own property` 查找，未命中则沿 `[[Prototype]]` 向上，直到 `null`。`class` 语法糖底层仍是 `prototype` + `constructor`。
+
+**闭包经典陷阱（面试必考）：**
+
+```typescript
+// 输出 3 3 3 —— var 无块级作用域，i 是同一个引用
+for (var i = 0; i < 3; i++) {
+  setTimeout(() => console.log(i), 0);
+}
+
+// 修复方案 1：let 块级绑定，每次循环新变量
+for (let i = 0; i < 3; i++) {
+  setTimeout(() => console.log(i), 0); // 0 1 2
+}
+
+// 修复方案 2：IIFE 捕获当前值
+for (var i = 0; i < 3; i++) {
+  ((j) => setTimeout(() => console.log(j), 0))(i);
+}
+```
+
+**内存泄漏场景：** 闭包持有大对象（DOM 节点、完整 messageList）+ 事件监听器未移除 → 对象无法 GC。AI 对话项目中，`useCallback` 闭包捕获整个 `messageList` 会导致历史消息无法释放。
+
+### 面试满分作答示例
+
+> **面试官：** 什么是闭包？闭包会导致内存泄漏吗？怎么排查？
+
+**答：**
+
+闭包是函数 + 其引用的词法环境的组合。当内层函数被返回或作为回调传递时，外层函数的变量环境不会被销毁，因为内层函数的 `[[Scope]]` 仍指向它。
+
+闭包**本身不是**内存泄漏，但**不当使用**会造成泄漏：
+
+1. **DOM 引用泄漏**：`element.onclick = () => { console.log(largeData) }`，DOM 被 JS 引用，DOM 又引用 JS，形成循环引用（现代 GC 能处理，但 detached DOM 仍占内存）。
+2. **全局 accidental 变量**：忘记 `const`，闭包内 `messageCache = [...]` 挂到 window。
+3. **定时器/监听器未清理**：SSE 流式组件 unmount 后，闭包里的 `setInterval` 仍在跑。
+
+排查手段：Chrome DevTools → Memory → Heap Snapshot，对比两次快照，搜索 `Detached HTMLElement`、`Closure (ChatInput)` 等 Retainer 链。
+
+> **追问：** `class` 继承和原型链继承有什么区别？`extends` 做了什么？
+
+**答：**
+
+ES6 `class` 是语法糖，底层仍是原型链：
+
+```typescript
+class Animal {
+  constructor(name: string) { this.name = name; }
+  speak() { return `${this.name} makes a sound`; }
+}
+
+class Dog extends Animal {
+  constructor(name: string, breed: string) {
+    super(name); // 等价于 Animal.call(this, name)
+    this.breed = breed;
+  }
+  speak() { return `${this.name} barks`; }
+}
+
+// 编译后等价关系：
+// Dog.prototype.__proto__ === Animal.prototype
+// Dog.__proto__ === Animal（静态方法继承）
+```
+
+`extends` 做了两件事：设置 `SubClass.prototype.__proto__ = SuperClass.prototype`（实例方法继承），以及 `SubClass.__proto__ = SuperClass`（静态方法继承）。`super()` 内部调用 `Reflect.construct` 创建 `this` 并绑定原型。
+
+React 组件中，`class Component extends React.Component` 正是这套机制——`setState` 定义在 `Component.prototype` 上，所有子类实例共享。
+
+---
+
+## 【Agent 与 AI 前沿】ReAct：推理与行动交织（Reasoning + Acting）
+
+### 核心概念
+
+ReAct（Yao et al., 2022）是 LLM Agent 的经典范式：**Thought（推理）→ Action（行动）→ Observation（观察）** 循环交织，让模型在"思考"和"调用工具"之间交替，而非一次性输出答案。
+
+对比纯 Tool Calling：Tool Calling 是"模型直接决定调工具"；ReAct 显式输出**推理链**，可解释性更强，复杂任务成功率更高（HotpotQA 等 benchmark 提升 10~20%）。
+
+### 工作流
+
+```mermaid
+flowchart TD
+    A[用户问题] --> B[Thought: 我需要先查天气再推荐穿搭]
+    B --> C[Action: get_weather(city='北京')]
+    C --> D[Observation: 北京明天 28°C 晴]
+    D --> E[Thought: 气温高，推荐轻薄衣物]
+    E --> F[Action: search_products(category='夏装')]
+    F --> G[Observation: 找到 3 款 T 恤]
+    G --> H[Thought: 信息足够，可以回答了]
+    H --> I[Final Answer: 北京明天 28°C...]
+```
+
+### ReAct Prompt 模板
+
+```typescript
+const REACT_SYSTEM_PROMPT = `你是一个能使用工具的助手。严格按以下格式回复：
+
+Thought: <你的推理过程，分析当前信息和下一步计划>
+Action: <工具名>[<JSON 参数>]
+Observation: <工具返回结果，由系统填充>
+... (Thought/Action/Observation 可重复 N 次)
+Thought: 我现在知道最终答案了
+Final Answer: <给用户的最终回复>
+
+可用工具：
+- get_weather(city: string): 查询城市天气
+- search_knowledge(query: string): 检索知识库
+- calculator(expression: string): 数学计算
+`;
+
+interface ReActStep {
+  type: 'thought' | 'action' | 'observation' | 'final_answer';
+  content: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+}
+```
+
+### 后端 Orchestrator 实现
+
+```typescript
+const ACTION_REGEX = /^Action:\s*(\w+)\[(.*)\]$/s;
+const FINAL_ANSWER_REGEX = /^Final Answer:\s*(.+)$/s;
+
+async function reactLoop(
+  userQuery: string,
+  tools: Map<string, ToolFn>,
+  maxSteps = 8,
+): Promise<string> {
+  const messages: ChatMessage[] = [
+    { role: 'system', content: REACT_SYSTEM_PROMPT },
+    { role: 'user', content: userQuery },
+  ];
+
+  for (let step = 0; step < maxSteps; step++) {
+    const response = await llm.chat.completions.create({
+      model: 'gpt-4o',
+      messages,
+      stop: ['Observation:'], // 在 Action 后截断，等工具结果填入
+    });
+
+    const text = response.choices[0]!.message.content ?? '';
+    messages.push({ role: 'assistant', content: text });
+
+    // 检查是否到达 Final Answer
+    const finalMatch = text.match(FINAL_ANSWER_REGEX);
+    if (finalMatch) return finalMatch[1]!.trim();
+
+    // 解析 Action
+    const actionMatch = text.match(ACTION_REGEX);
+    if (!actionMatch) {
+      throw new Error(`Invalid ReAct format at step ${step}: ${text}`);
+    }
+
+    const [, toolName, argsJson] = actionMatch;
+    const toolFn = tools.get(toolName!);
+    if (!toolFn) throw new Error(`Unknown tool: ${toolName}`);
+
+    const args = JSON.parse(argsJson!) as Record<string, unknown>;
+    const observation = await toolFn(args);
+
+    // 将 Observation 作为 user 消息追加（模拟环境反馈）
+    messages.push({
+      role: 'user',
+      content: `Observation: ${JSON.stringify(observation)}`,
+    });
+  }
+
+  throw new Error('ReAct loop exceeded max steps');
+}
+```
+
+### 前端展示 ReAct 推理链
+
+AI 对话项目中，ReAct 的 Thought/Action 应**可视化**给用户：
+
+```typescript
+type AgentMessagePhase =
+  | { type: 'thinking'; content: string }
+  | { type: 'tool_call'; tool: string; args: unknown; status: 'pending' | 'done' }
+  | { type: 'tool_result'; content: string }
+  | { type: 'answer'; content: string };
+
+function AgentTraceTimeline({ phases }: { phases: AgentMessagePhase[] }) {
+  return (
+    <div className="agent-trace">
+      {phases.map((phase, i) => {
+        if (phase.type === 'thinking') {
+          return (
+            <details key={i} className="thought-block">
+              <summary>💭 思考中...</summary>
+              <p>{phase.content}</p>
+            </details>
+          );
+        }
+        if (phase.type === 'tool_call') {
+          return (
+            <div key={i} className="tool-call-card">
+              🔧 调用 {phase.tool}({JSON.stringify(phase.args)})
+              {phase.status === 'pending' && <Spinner />}
+            </div>
+          );
+        }
+        // ... 其他 phase 渲染
+        return null;
+      })}
+    </div>
+  );
+}
+```
+
+### ReAct vs 其他范式对比
+
+| 范式 | 特点 | 适用场景 |
+|------|------|----------|
+| **ReAct** | 显式推理链 + 工具调用 | 多步推理、需要可解释性 |
+| **Tool Calling** | 直接 function call，无 Thought | 简单工具调用 |
+| **RAG** | 检索增强，无行动循环 | 知识库问答 |
+| **Plan-and-Execute** | 先出完整计划再逐步执行 | 长流程任务（写代码、做调研） |
+
+---
+
+## 【AI智能对话项目·面试深挖】Context Token 裁剪与对话窗口管理
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** 你的 AI 对话项目上下文窗口有限，长对话怎么处理的？前端还是后端裁剪？
+
+> **Q2：** 你说"从尾部向前取消息"，那 system prompt 会被裁掉吗？用户设定的角色人设丢了怎么办？
+
+> **Q3：** Token 怎么估算的？为什么不用 tiktoken？估算偏差大会导致什么问题？
+
+> **Q4：** 如果单条消息（比如用户贴了 10 万字的 PDF）就超过窗口上限，你怎么处理？
+
+> **Q5（终极陷阱）：** 裁剪后用户问"你刚才说的第三点是什么"，模型答不上来——这是 bug 还是预期行为？产品层面怎么缓解？
+
+### ② 核心破题方案（结合 `react-llm-Chat` 真实实现）
+
+项目源码 `lib/contextChatCrop.ts` + `app/api/chat/route.ts` 实现了**服务端裁剪**：
+
+**架构分层：**
+
+| 层级 | 职责 | 本项目实现 |
+|------|------|-----------|
+| 前端 | 展示完整历史（DB 持久化） | Prisma + messageList 全量渲染 |
+| 后端 API | 发请求前裁剪到模型窗口 | `cropChatMessagesForApi()` |
+| 模型 | 在窗口内生成回复 | OpenAI `chat.completions.create` |
+
+**裁剪算法核心逻辑：**
+
+```typescript
+// 1. 计算预算 = 模型上限 - 预留输出 tokens
+const budget = Math.max(1024, getModelContextLimit(model) - reservedOutputTokens(model));
+
+// 2. system prompt 优先保留（角色人设不丢）
+if (systemMessage && systemTokens <= budget) {
+  picked.push(systemMessage);
+  used += systemTokens;
+}
+
+// 3. 从消息列表尾部向前取，直到 token 预算耗尽
+for (let i = apiMessages.length - 1; i >= 0; i--) {
+  if (m.role === 'system') continue; // 已处理
+  if (used + messageTokens(m) <= budget) {
+    picked.push(m);
+    used += messageTokens(m);
+  } else {
+    cropped = true;
+    break;
+  }
+}
+
+// 4. 移除开头的 assistant 消息（保证 user 开头，符合 API 规范）
+while (picked[0]?.role === 'assistant') {
+  picked.shift();
+  cropped = true;
+}
+
+// 5. 单条超限：二分截断内容尾部，保留最新文本
+function truncateContentToMaxTokens(content, maxTokens) {
+  // 二分查找最大 suffix 长度，前缀加 "...[上下文过长，已省略前文]..."
+}
+```
+
+**启发式 Token 估算（避免浏览器端 wasm 依赖）：**
+
+```typescript
+export function estimateTokens(text: string): number {
+  const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
+  const words = (text.match(/[A-Za-z]+(?:'[A-Za-z]+)?/g) ?? []).length;
+  const numbers = (text.match(/\d+(?:[.,]\d+)?/g) ?? []).length;
+  const others = Math.max(0, text.length - coveredChars);
+  return Math.max(1, Math.ceil(cjk + words + numbers + others * 0.5));
+}
+```
+
+**各模型窗口配置：**
+
+```typescript
+const MODEL_CONTEXT_LIMITS = {
+  'gpt-3.5-turbo': 16385,
+  'gpt-4o-mini': 128000,
+  'gpt-4o': 128000,
+  'deepseek-r1': 65536,
+  default: 8192,
+};
+```
+
+**产品层缓解"失忆"体验：**
+
+1. **UI 提示**：裁剪发生时 toast "部分早期对话未纳入上下文"
+2. **摘要压缩**：被裁掉的消息先做 LLM Summary，以 system 附注形式注入
+3. **手动 pin**：用户可标记重要消息"始终保留"
+4. **分会话归档**：超长对话自动 fork 新 session
+
+### ③ 满分回答话术（可直接背诵）
+
+> "长对话上下文管理我们采用**服务端裁剪 + 前端全量展示**的分层策略。
+>
+> 前端 messageList 从 Prisma 拉全量历史供用户浏览；真正发给 LLM 的请求在 Next.js API Route 里调用 `cropChatMessagesForApi` 裁剪。这样用户看到完整聊天记录，但 API 请求体始终控制在模型窗口内。
+>
+> 裁剪策略三点：**system prompt 优先保留**（用户设定的角色人设不会被裁）；**从尾部向前取**（最近对话优先级最高）；**单条超限二分截断尾部**（保留最新内容，前缀加省略提示）。
+>
+> Token 估算用纯 JS 启发式（CJK 1 字符 ≈ 1 token，英文单词 ≈ 1 token），没引入 tiktoken wasm——裁剪场景允许 ±10% 误差，目标是'不超窗口'而非精确计费。生产环境若需精确计费可切服务端 tiktoken。
+>
+> 开发环境裁剪时会打 log `[api/chat] 智能裁剪: { originalCount, kept }`，方便调试。用户反馈'模型忘了之前说的'时，我会解释这是 context window 物理限制，产品侧计划加**历史摘要注入**和**裁剪提示 UI**。"
+
+---
+
+## 【秋招必考手撕题】深拷贝（Deep Clone）
+
+> 今日为**前端核心 API 实现日**（Day 3）。完整实现支持循环引用、Date/RegExp/Map/Set、TypedArray 的深拷贝。
+
+### 题目
+
+实现 `deepClone<T>(value: T, hash?: WeakMap<object, unknown>): T`，要求：
+
+- 基本类型直接返回
+- 对象/数组递归拷贝
+- 处理循环引用（不栈溢出）
+- 支持 `Date`、`RegExp`、`Map`、`Set`
+- 可选：支持 `TypedArray`、`ArrayBuffer`
+
+### 完整实现
+
+```typescript
+function deepClone<T>(
+  value: T,
+  hash: WeakMap<object, unknown> = new WeakMap(),
+): T {
+  // 基本类型 + null + undefined + function（函数通常共享引用）
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  // 循环引用检测
+  if (hash.has(value as object)) {
+    return hash.get(value as object) as T;
+  }
+
+  // Date
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as T;
+  }
+
+  // RegExp
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags) as T;
+  }
+
+  // Map
+  if (value instanceof Map) {
+    const result = new Map<unknown, unknown>();
+    hash.set(value, result);
+    value.forEach((v, k) => {
+      result.set(deepClone(k, hash), deepClone(v, hash));
+    });
+    return result as T;
+  }
+
+  // Set
+  if (value instanceof Set) {
+    const result = new Set<unknown>();
+    hash.set(value, result);
+    value.forEach((v) => {
+      result.add(deepClone(v, hash));
+    });
+    return result as T;
+  }
+
+  // ArrayBuffer（拷贝底层内存）
+  if (value instanceof ArrayBuffer) {
+    const copy = value.slice(0);
+    hash.set(value, copy);
+    return copy as T;
+  }
+
+  // TypedArray（Int8Array, Uint8Array, Float32Array 等）
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    const Ctor = (value as object).constructor as new (buffer: ArrayBuffer) => T;
+    const copy = new Ctor((value as ArrayBufferView).buffer.slice(0));
+    hash.set(value as object, copy);
+    return copy;
+  }
+
+  // 普通对象 / 数组
+  const result = (Array.isArray(value)
+    ? []
+    : Object.create(Object.getPrototypeOf(value))) as T;
+
+  hash.set(value as object, result);
+
+  // 拷贝 Symbol key
+  const symKeys = Object.getOwnPropertySymbols(value as object);
+  for (const sym of symKeys) {
+    (result as Record<symbol, unknown>)[sym] = deepClone(
+      (value as Record<symbol, unknown>)[sym],
+      hash,
+    );
+  }
+
+  // 拷贝 string key
+  for (const key of Object.keys(value as object)) {
+    (result as Record<string, unknown>)[key] = deepClone(
+      (value as Record<string, unknown>)[key],
+      hash,
+    );
+  }
+
+  return result;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| 循环引用 `a.self = a` | `WeakMap` 缓存已拷贝对象，遇重复直接返回 |
+| `Date` / `RegExp` | 专用分支，不能走通用对象递归 |
+| `Map` key 是对象 | key 也需要 deepClone |
+| `函数` / `DOM 节点` | 通常直接返回原引用（深拷贝函数无意义） |
+| `undefined` 作为对象 value | `JSON.parse` 会丢失；手动递归可保留 |
+| 原型链上的属性 | 只拷贝 own property；如需继承属性用 `for...in` + `hasOwnProperty` |
+
+### 时空复杂度
+
+- **时间**：O(n)，n = 所有可达节点数（每个节点访问一次）
+- **空间**：O(n)，递归栈 + WeakMap 缓存（最坏 O(d) 递归深度，d = 树深度）
+
+### 与标准 API 对比
+
+| 方案 | 循环引用 | 特殊类型 | 性能 |
+|------|----------|----------|------|
+| `JSON.parse(JSON.stringify())` | ❌ 抛错 | ❌ 丢失 Date/RegExp/undefined | 快 |
+| `structuredClone()` | ✅ | ✅ 原生支持大部分类型 | 最快（浏览器 C++ 实现） |
+| 手写 deepClone | ✅ 可控 | ✅ 按需扩展 | 中 |
+
+### 与 AI 对话项目的关联
+
+Chat 状态快照、撤销/重做、多 tab 同步场景需要深拷贝 messageList：
+
+```typescript
+// 错误：浅拷贝导致嵌套对象共享引用
+const snapshot = [...messageList]; // message.content 仍共享
+
+// 正确：深拷贝或使用 immutable 更新
+const snapshot = deepClone(messageList);
+
+// 生产推荐：immutable 模式替代深拷贝
+dispatch({
+  type: ActionType.UPDATE_MESSAGE,
+  message: { ...msg, content: msg.content + token }, // 只拷贝变更路径
+});
+```
+
+React 状态管理中，**结构共享（Structural Sharing）** 优于无脑 deepClone——Immer、Redux Toolkit 的 `createSlice` 都是这个思路，O(变更路径长度) 而非 O(整棵树)。
+
+---
+
+### 📅 2026-06-24（Day 4）
+
+---
+
+## 【前端核心八股】React Diff 算法与 Key 机制
+
+### 核心简述
+
+React 的 Reconciliation（协调）核心是 **Diff 算法**——在 render 阶段对比新旧 Fiber 树，找出最小 DOM 变更集。React 并未实现通用的 O(n³) 树编辑距离，而是用 **O(n) 启发式策略**，基于两个假设：
+
+1. **不同类型的元素会产生不同的树**——`div → span` 直接卸载旧子树、挂载新子树，不做逐节点 diff。
+2. **开发者可通过 `key` 标识哪些子元素是稳定的**——同一层级列表 diff 时，key 决定"复用 vs 移动 vs 卸载"。
+
+**单节点 Diff（beginWork 阶段）：**
+
+| 对比维度 | 行为 |
+|----------|------|
+| `type` 不同 | `deleteRemainingChildren` + 创建新 Fiber |
+| `type` 相同 | 复用 DOM 节点，仅更新 props（`updateFiberProperties`） |
+| `key` 不同（同级） | 视为不同节点，旧节点标记 `Deletion` |
+
+**多节点 Diff（ reconcileChildrenArray ）：**
+
+React 17+ 对同级数组 children 采用 **两轮遍历 + Map 缓存**：
+
+1. **第一轮（从左到右）**：新旧 `key` 相同且 `type` 相同 → 复用；遇到第一个不可复用节点 → break。
+2. **第二轮**：
+   - 旧节点有剩余 → 放入 `existingChildren` Map（key → Fiber）
+   - 新节点有剩余 → 从 Map 中查找可复用 Fiber，找不到则 `createFiber`
+3. **最后**：Map 中剩余旧 Fiber 全部标记删除。
+
+**Key 的坑：**
+
+```typescript
+// ❌ 用 index 作 key —— 列表头部插入会导致后续所有项 key 变化，全部 remount
+messages.map((msg, index) => <MessageItem key={index} message={msg} />);
+
+// ✅ 用稳定唯一 id —— 仅变更项 diff，其余复用 DOM + 组件 state
+messages.map((msg) => <MessageItem key={msg.id} message={msg} />);
+```
+
+**与 AI 对话项目的关联：** 流式输出时 `UPDATE_MESSAGE` 只改最后一条 assistant 消息的 `content`，若 key 稳定，React 只 diff 该 Fiber 的 props，不会 remount 整个 MessageList。若误用 `index` 作 key，中途插入 system 消息会导致所有后续消息 remount，Markdown 重解析 + SyntaxHighlighter 全量重建，打字机直接卡死。
+
+### 面试满分作答示例
+
+> **面试官：** React Diff 为什么是 O(n)？key 用 index 有什么问题？
+
+**答：**
+
+React Diff 的 O(n) 来自**分层比较 + 启发式剪枝**，不是精确最小编辑距离：
+
+1. **树的分层性**：只比较同一层级的兄弟节点，不跨层级 diff——复杂度从 O(n³) 降到 O(n)。
+2. **type 不同直接替换**：不做子树级别的精细对比，减少比较次数。
+3. **key 加速列表 diff**：用 Map 做 O(1) 查找，避免嵌套循环。
+
+**index 作 key 的致命问题**——以 AI 对话场景为例：
+
+```typescript
+// 用户在第 0 条前插入一条 system 消息
+// 旧: [user₀, assistant₀, assistant₁]  key=[0,1,2]
+// 新: [system, user₀, assistant₀, assistant₁]  key=[0,1,2,3]
+// assistant₀ 的 key 从 1→2，React 认为 index=1 的节点"变了"，remount 而非 update
+```
+
+后果链：**组件 state 丢失**（复制按钮 copied 状态重置）→ **DOM 全量重建**（Markdown 从空重新 parse）→ **滚动位置跳动**（虚拟列表 measureElement 重新测量）。
+
+正确做法：用 `message.id`（uuid）作 key。流式更新时同一 id 的 Fiber 复用，仅 `content` prop 变化触发 re-render，`memo(Markdown)` 可进一步跳过无变化的消息。
+
+> **追问：** `memo` 和 Diff 是什么关系？
+
+**答：** Diff 决定"复用哪个 Fiber 节点"；`memo` 在 render 阶段做 **props 浅比较**，若 props 未变则 bailout（跳过该组件及子树的 reconcile）。两者配合：Diff 保证 Fiber 复用，`memo` 保证 reconcile 后跳过不必要的 render。AI 对话中应对**非 streaming 的历史消息**包 `memo`，streaming 那条不加 memo（content 每帧都变）。
+
+---
+
+## 【Agent 与 AI 前沿】Agent Memory 架构：短期记忆 vs 长期记忆
+
+### 核心概念
+
+LLM 的 Context Window 是**有界 RAM**——Agent 要在有限 token 内完成多轮推理，必须设计 **Memory 分层架构**，模拟人类"工作记忆 + 长期记忆"。
+
+```mermaid
+flowchart TB
+    subgraph STM["Short-term Memory（工作记忆）"]
+        CW["Context Window<br/>最近 N 轮对话"]
+        SM["System Prompt<br/>角色 / 工具定义"]
+    end
+
+    subgraph LTM["Long-term Memory（长期记忆）"]
+        VDB["Vector DB<br/>语义检索"]
+        KG["Knowledge Graph<br/>实体关系"]
+        SUM["Conversation Summary<br/>历史摘要"]
+    end
+
+    U["用户输入"] --> R["Retriever"]
+    R --> VDB
+    R --> SUM
+    VDB --> MERGE["Context Assembler"]
+    SUM --> MERGE
+    SM --> MERGE
+    CW --> MERGE
+    MERGE --> LLM["LLM 推理"]
+    LLM --> W["Write-back"]
+    W --> VDB
+    W --> SUM
+    W --> CW
+```
+
+### 三层 Memory 模型
+
+| 层级 | 存储 | 生命周期 | 典型实现 |
+|------|------|----------|----------|
+| **Working Memory** | Context Window | 当前会话 | messages[] 数组 |
+| **Episodic Memory** | 向量数据库 | 跨会话持久 | Pinecone / pgvector / Chroma |
+| **Semantic Memory** | 知识图谱 / 结构化 DB | 长期 | Neo4j / 用户 Profile 表 |
+
+### TypeScript 实现：Memory Manager
+
+```typescript
+interface MemoryChunk {
+  id: string;
+  content: string;
+  embedding: number[];
+  metadata: {
+    chatId: string;
+    role: 'user' | 'assistant';
+    timestamp: number;
+    importance: number; // 0-1，用于淘汰策略
+  };
+}
+
+interface MemoryConfig {
+  maxContextTokens: number;
+  summaryThreshold: number; // 超过此轮数触发摘要
+  topK: number;               // 向量检索返回条数
+}
+
+class AgentMemoryManager {
+  constructor(
+    private vectorStore: VectorStore,
+    private llm: LLMClient,
+    private config: MemoryConfig,
+  ) {}
+
+  /** 组装最终发给 LLM 的 messages */
+  async assembleContext(
+    chatId: string,
+    recentMessages: ChatMessage[],
+    userQuery: string,
+  ): Promise<ChatMessage[]> {
+    // 1. 向量检索相关历史（Long-term）
+    const queryEmbedding = await this.llm.embed(userQuery);
+    const relevantChunks = await this.vectorStore.search(
+      queryEmbedding,
+      { filter: { chatId }, topK: this.config.topK },
+    );
+
+    // 2. 获取会话摘要（Episodic → compressed）
+    const summary = await this.getOrCreateSummary(chatId, recentMessages);
+
+    // 3. 裁剪近期消息（Working Memory）
+    const croppedRecent = cropMessagesByTokenBudget(
+      recentMessages,
+      this.config.maxContextTokens * 0.6, // 60% 给近期对话
+    );
+
+    // 4. 组装
+    return [
+      { role: 'system', content: this.buildSystemWithMemory(summary, relevantChunks) },
+      ...croppedRecent,
+    ];
+  }
+
+  /** 对话结束后 write-back 到长期记忆 */
+  async persistTurn(chatId: string, turn: ChatMessage[]): Promise<void> {
+    for (const msg of turn) {
+      const embedding = await this.llm.embed(msg.content);
+      await this.vectorStore.upsert({
+        id: `${chatId}:${msg.id}`,
+        content: msg.content,
+        embedding,
+        metadata: {
+          chatId,
+          role: msg.role,
+          timestamp: Date.now(),
+          importance: await this.scoreImportance(msg),
+        },
+      });
+    }
+  }
+
+  private async getOrCreateSummary(
+    chatId: string,
+    messages: ChatMessage[],
+  ): Promise<string> {
+    const cached = await this.vectorStore.get(`summary:${chatId}`);
+    if (cached) return cached.content;
+
+    if (messages.length < this.config.summaryThreshold) return '';
+
+    const summary = await this.llm.chat({
+      messages: [{
+        role: 'user',
+        content: `请用 200 字以内摘要以下对话的关键信息、用户偏好和未决问题：\n${
+          messages.map(m => `${m.role}: ${m.content}`).join('\n')
+        }`,
+      }],
+    });
+
+    await this.vectorStore.upsert({
+      id: `summary:${chatId}`,
+      content: summary,
+      embedding: await this.llm.embed(summary),
+      metadata: { chatId, role: 'system', timestamp: Date.now(), importance: 1 },
+    });
+
+    return summary;
+  }
+
+  private buildSystemWithMemory(
+    summary: string,
+    chunks: MemoryChunk[],
+  ): string {
+    const parts = ['You are a helpful assistant.'];
+    if (summary) parts.push(`\n[Conversation Summary]\n${summary}`);
+    if (chunks.length) {
+      parts.push('\n[Relevant Past Context]');
+      chunks.forEach((c, i) => parts.push(`${i + 1}. ${c.content}`));
+    }
+    return parts.join('\n');
+  }
+
+  private async scoreImportance(msg: ChatMessage): Promise<number> {
+    // 启发式：用户明确偏好 / 纠错 / 关键决策 → 高 importance
+    const signals = [/记住|以后| always|never|重要|关键/i];
+    return signals.some(r => r.test(msg.content)) ? 0.9 : 0.3;
+  }
+}
+```
+
+### Memory 淘汰策略
+
+| 策略 | 适用场景 | 实现 |
+|------|----------|------|
+| **FIFO** | 简单聊天 | 删最旧消息（本项目 `cropChatMessagesForApi`） |
+| **Summarize-and-Replace** | 长对话 | 旧消息压缩为 summary 注入 system |
+| **Importance-based** | Agent 任务型 | 低 importance chunk 优先淘汰 |
+| **Hybrid RAG** | 知识密集型 | 近期全保留 + 远期向量检索 |
+
+### 与 react-llm-Chat 项目的映射
+
+| 项目现状 | Memory 层级 | 升级方向 |
+|----------|-------------|----------|
+| Prisma 存全量 message | Episodic（持久化） | ✅ 已有 |
+| `cropChatMessagesForApi` 裁剪 | Working Memory 管理 | ✅ 已有 |
+| 无向量检索 | Long-term 语义记忆 | 加 pgvector + embed API |
+| 无跨会话摘要 | Episodic → Summary | 对话结束触发 summary job |
+| localStorage 存 theme/model | 用户 Preference Memory | 可扩展为 user profile |
+
+---
+
+## 【AI 智能对话项目·面试深挖】SSE 流中断、AbortController 与「停止/重新生成」
+
+### ① 面试官连环陷阱
+
+> **Q1：** 用户点"停止生成"，你们怎么中断 SSE 流？只停前端渲染够吗？
+
+> **Q2：** 停止后数据库里 assistant 消息存了还是没存？半截回复怎么处理？
+
+> **Q3：** "重新生成"时，如果上一条 assistant 消息还没落库（比如刚 stop），会怎样？
+
+> **Q4：** 切换会话时正在 streaming 的请求怎么处理？会不会串台？
+
+> **Q5：** deepseek-r1 的 NDJSON 流和 GPT 的 plain text 流，中断逻辑一样吗？
+
+### ② 核心破题方案（结合真实代码）
+
+**项目现状梳理（`ChatInput.tsx` + `app/api/chat/route.ts`）：**
+
+```typescript
+// 前端：AbortController + stopRef 双保险
+const controller = new AbortController();
+const stopRef = useRef(false);
+
+while (!done) {
+  if (stopRef.current) {
+    aborted = true;
+    controller.abort(); // 中断 fetch
+    break;
+  }
+  result = await reader.read();
+  // ... 累加 content，dispatch UPDATE_MESSAGE
+}
+
+// finally：空内容 + 中断 → 移除临时 assistant 消息
+if (aborted && !content && !reasoningContent) {
+  dispatch({ type: ActionType.REMOVE_MESSAGE, message: responseMessage });
+}
+```
+
+```typescript
+// 后端：finally 块持久化（无论正常结束还是 stream interrupted）
+finally {
+  if (shouldPersist && assistantReply) {
+    await prisma.message.create({ data: { chatId, role: 'assistant', content: assistantReply } });
+  }
+  try { controller.close(); } catch { /* 客户端提前断开 */ }
+}
+```
+
+**关键设计决策表：**
+
+| 场景 | 前端行为 | 后端行为 | DB 状态 |
+|------|----------|----------|---------|
+| 正常流结束 | `streamingId = ''` | finally 写入完整 reply | 完整消息 |
+| Stop（有内容） | 保留本地消息，`streamingId = ''` | finally 写入**已收到部分** | 半截消息 |
+| Stop（无内容） | `REMOVE_MESSAGE` 删临时消息 | finally 跳过（reply 为空） | 无 assistant 记录 |
+| 网络断开 | catch 打 log，保留已有 content | catch + finally 写 partial | 可能 partial |
+| 切换会话 | `stopRef.current = true` | stream interrupted | partial 或空 |
+
+**切换会话防串台：**
+
+```typescript
+useEffect(() => {
+  if (chatIdRef.current === selectedChat?.id) return;
+  chatIdRef.current = selectedChat?.id || '';
+  stopRef.current = true; // 切换会话 → 中止当前流
+}, [selectedChat]);
+```
+
+**重新生成的容错：**
+
+```typescript
+async function resend() {
+  const result = await deleteMessage(messages[messages.length - 1].id);
+  // 临时消息可能尚未落库（例如中断生成），delete 失败也继续
+  if (!result) {
+    console.warn('删除历史助手消息失败，按本地状态继续重发');
+  }
+  dispatch({ type: ActionType.REMOVE_MESSAGE, message: lastAssistant });
+  doSend(messages.slice(0, -1));
+}
+```
+
+**NDJSON vs Plain Text 中断差异：**
+
+| 格式 | 解析方式 | 中断风险 |
+|------|----------|----------|
+| Plain text (`gpt-4o`) | `content += chunk` | 低，任意截断点有效 |
+| NDJSON (`deepseek-r1`) | 按 `\n` 分行 JSON.parse | 最后一行可能不完整，需 buffer 处理 |
+
+项目已处理：NDJSON 用 `ndjsonBuffer` 保留末行，`finally` 再 parse 一次剩余 buffer。
+
+**生产级改进方案（面试加分项）：**
+
+```typescript
+// 1. 前端：AbortController 应存入 ref，stop 按钮直接 controller.abort()
+const abortRef = useRef<AbortController | null>(null);
+abortRef.current = controller;
+onClick={() => abortRef.current?.abort()}
+
+// 2. 后端：支持 If-Match / generationId，防止重复写入
+// POST body 加 { generationId: uuid }，DB unique constraint
+
+// 3. 半截消息 UI 标记
+if (message.content && !message.completed) {
+  return <Markdown>{message.content + ' [已停止生成]'}</Markdown>;
+}
+
+// 4. SSE 断线重连（当前项目未实现，但面试必问）
+// 方案 A：后端持久化 stream cursor，前端重连时 ?offset=N
+// 方案 B：轮询 /api/message/list 拉取 DB 中 partial → complete 的内容
+// 方案 C：WebSocket 双向通道，服务端 push + 客户端 ack
+```
+
+**虚拟滚动 + 流式更新的联动（`MessageList.tsx`）：**
+
+```typescript
+const rowVirtualizer = useVirtualizer({
+  count: messageList.length,
+  estimateSize: () => 180,
+  overscan: 6,
+});
+
+// streaming 时自动滚底（userScrolled=false 才触发）
+useEffect(() => {
+  if (streamingId && !userScrolled) scrollToBottom();
+}, [streamingId, messageList, userScrolled]);
+```
+
+陷阱：虚拟列表 `measureElement` 在 content 变长时会重新测量高度，频繁触发 layout。优化：`estimateSize` 动态化 + streaming 消息单独标记避免 overscan 外的 remeasure。
+
+### ③ 满分回答话术（可直接背诵）
+
+> "停止生成的完整链路是**前端 AbortController 中断 fetch + 后端 finally 块持久化 partial 内容**。
+>
+> 前端用 `stopRef` 标志位在 `reader.read()` 循环中检测，触发 `controller.abort()` 断开 TCP；`finally` 里如果 aborted 且 content 为空，会 `REMOVE_MESSAGE` 删掉临时 assistant 占位，避免空消息残留。如果有 partial content，保留本地展示，后端 `finally` 也会把已收到的 token 写入 Prisma。
+>
+> 切换会话时 `useEffect` 监听 `selectedChat` 变化，自动设 `stopRef=true` 中止旧流，防止 A 会话的 token 写入 B 会话。
+>
+> 重新生成做了容错：先调 `/api/message/delete` 删 DB 记录，失败也继续（因为 stop 后可能没落库），本地 `REMOVE_MESSAGE` 后重新 `doSend`。
+>
+> deepseek-r1 用 NDJSON 格式，中断时最后一行 JSON 可能不完整，我们用 `ndjsonBuffer` 缓存 + `finally` 补 parse。如果面试官追问断线重连，我会说当前项目是**请求-响应式 SSE**而非长连接，断线后靠 DB partial 记录 + 前端 re-fetch 恢复，而不是 SSE 原生 Last-Event-ID 重连。"
+
+---
+
+## 【秋招必考手撕题】LeetCode 198 · 打家劫舍（动态规划）
+
+> 今日为**LeetCode 中等难度日**（Day 4，偶数日）。经典一维 DP，大厂面试高频，考察状态定义与空间优化。
+
+### 题目
+
+你是一个专业的小偷，计划偷窃沿街的房屋。每间房内都藏有一定的现金，**相邻的房屋装有相互连通的防盗系统**，如果两间相邻的房屋在同一晚上被小偷闯入，系统会自动报警。
+
+给定一个代表每个房屋存放金额的非负整数数组 `nums`，计算你不触动警报装置的情况下，一夜之内能够偷窃到的最高金额。
+
+```typescript
+function rob(nums: number[]): number;
+// 示例: [2,7,9,3,1] → 12 (2+9+1)
+// 示例: [1,2,3,1]   → 4  (1+3)
+```
+
+### 思路分析
+
+**状态定义：** `dp[i]` = 考虑前 `i+1` 间房（下标 0..i）能偷到的最大金额。
+
+**状态转移：**
+
+- **偷第 i 间**：`nums[i] + dp[i-2]`（不能偷 i-1）
+- **不偷第 i 间**：`dp[i-1]`
+- `dp[i] = max(nums[i] + dp[i-2], dp[i-1])`
+
+**边界：** `dp[0] = nums[0]`，`dp[1] = max(nums[0], nums[1])`
+
+```mermaid
+flowchart LR
+    H0["房屋0: 2"] --> D0["dp[0]=2"]
+    H1["房屋1: 7"] --> D1["dp[1]=7"]
+    H2["房屋2: 9"] --> D2["dp[2]=max(2+9, 7)=11"]
+    H3["房屋3: 3"] --> D3["dp[3]=max(7+3, 11)=11"]
+    H4["房屋4: 1"] --> D4["dp[4]=max(11+1, 11)=12"]
+```
+
+### 完整实现
+
+```typescript
+function rob(nums: number[]): number {
+  const n = nums.length;
+  if (n === 0) return 0;
+  if (n === 1) return nums[0];
+
+  // 空间优化：只需 dp[i-1] 和 dp[i-2]
+  let prev2 = nums[0];                    // dp[i-2]
+  let prev1 = Math.max(nums[0], nums[1]); // dp[i-1]
+
+  for (let i = 2; i < n; i++) {
+    const curr = Math.max(prev1, prev2 + nums[i]);
+    prev2 = prev1;
+    prev1 = curr;
+  }
+
+  return prev1;
+}
+```
+
+### 通用 DP 模板（带路径回溯）
+
+```typescript
+function robWithPlan(nums: number[]): { max: number; houses: number[] } {
+  const n = nums.length;
+  if (n === 0) return { max: 0, houses: [] };
+  if (n === 1) return { max: nums[0], houses: [0] };
+
+  const dp = new Array<number>(n);
+  const pick = new Array<boolean>(n); // pick[i] = 是否偷第 i 间
+
+  dp[0] = nums[0];
+  dp[1] = nums[1];
+  pick[0] = true;
+  pick[1] = nums[1] > nums[0];
+  if (nums[1] > nums[0]) dp[1] = nums[1];
+
+  for (let i = 2; i < n; i++) {
+    const robCurrent = dp[i - 2] + nums[i];
+    const skipCurrent = dp[i - 1];
+
+    if (robCurrent > skipCurrent) {
+      dp[i] = robCurrent;
+      pick[i] = true;
+    } else {
+      dp[i] = skipCurrent;
+      pick[i] = false;
+    }
+  }
+
+  // 回溯哪些房子被偷
+  const houses: number[] = [];
+  let i = n - 1;
+  while (i >= 0) {
+    if (pick[i]) {
+      houses.unshift(i);
+      i -= 2;
+    } else {
+      i -= 1;
+    }
+  }
+
+  return { max: dp[n - 1], houses };
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `nums = []` | 返回 0 |
+| `nums = [5]` | 返回 5 |
+| 全 0 | DP 正常跑，结果为 0 |
+| 递增序列 `[1,2,3,4]` | 选偶数位 `[1,3]` 或 `[2,4]`，DP 自动取 max |
+| 大数组（10⁵） | 必须用 O(1) 空间滚动数组，O(n) 时间 |
+
+### 时空复杂度
+
+- **时间**：O(n)，每个房屋访问一次
+- **空间**：O(1)（滚动变量）或 O(n)（完整 dp 数组 + 路径回溯）
+
+### 变形题预告（面试连环追问）
+
+| 变形 | 关键变化 |
+|------|----------|
+| **213. 打家劫舍 II** | 环形数组，拆成 `[0..n-2]` 和 `[1..n-1]` 两次 DP |
+| **337. 打家劫舍 III** | 二叉树，后序遍历 `rob(node) = max(rob(L)+rob(R)+val, rob(L.left)+rob(L.right)+rob(R.left)+rob(R.right)+val)` |
+| **740. 删除并获得数组最大和** | 等价变形，先计数 freq 再 DP |
+
+### 与 AI 对话项目的关联
+
+Token 预算分配本质是"不能选相邻"的变种——附件 FIFO 裁剪时，若每个附件有 token 成本和价值（信息密度），可用 DP 求**不超过预算的最大信息量**：
+
+```typescript
+// 简化模型：每个附件 (tokens, value)，不能同时选"相邻优先级冲突"的附件
+function maxAttachmentValue(
+  items: { tokens: number; value: number }[],
+  budget: number,
+): number {
+  const n = items.length;
+  const dp = new Array<number>(budget + 1).fill(0);
+
+  for (const { tokens, value } of items) {
+    for (let w = budget; w >= tokens; w--) {
+      dp[w] = Math.max(dp[w], dp[w - tokens] + value);
+    }
+  }
+  return dp[budget];
+}
+```
+
+本项目 `fitMultipleAttachmentsToBudget` 用的是 FIFO 贪心而非 DP——面试时可主动对比："贪心 O(n) 简单可预期；若附件间有互斥/依赖关系，需切 0/1 背包或 DP"。
+
+---
+
+### 📅 2026-06-25（Day 5）
+
+---
+
+## 【前端核心八股】浏览器渲染流水线（Critical Rendering Path）与性能优化
+
+### 核心简述
+
+浏览器从 URL 到像素，经历 **HTML 解析 → CSS 解析 → 布局 → 绘制 → 合成** 五段流水线。任何一步阻塞都会拖慢首屏或交互响应。大厂面试要求你能把 **DevTools Performance 面板里的 Long Task** 映射回具体阶段。
+
+**Critical Rendering Path（关键渲染路径）：**
+
+```mermaid
+flowchart LR
+    HTML["HTML 字节流"] --> DOM["DOM Tree"]
+    CSS["CSS 字节流"] --> CSSOM["CSSOM Tree"]
+    DOM --> RTree["Render Tree<br/>(DOM ∩ CSSOM)"]
+    CSSOM --> RTree
+    RTree --> Layout["Layout / Reflow<br/>计算几何位置"]
+    Layout --> Paint["Paint<br/>填充像素"]
+    Paint --> Composite["Composite<br/>GPU 图层合成"]
+```
+
+**各阶段触发条件与代价：**
+
+| 阶段 | 触发操作 | 代价 | 优化手段 |
+|------|----------|------|----------|
+| **Layout（回流）** | 读/写几何属性（`offsetWidth`、`scrollTop`、改 `width`） | 高——可能整页重算 | 批量读写分离、`transform` 代替 `top/left` |
+| **Paint（重绘）** | 改颜色、`visibility`、阴影 | 中——重绘受影响区域 | 减少绘制面积、`will-change` 提示 |
+| **Composite（合成）** | `transform`、`opacity` 动画 | 低——GPU 线程 | 动画优先用 `transform: translateZ(0)` |
+
+**JS 与渲染的交叉点：**
+
+1. `<script>` 默认**阻塞 HTML 解析**（无 `defer/async`）→ 延迟 DOMContentLoaded
+2. `<link rel="stylesheet">` 阻塞渲染（CSSOM 未完成不 paint）——**render-blocking resource**
+3. `requestAnimationFrame` 回调在**下一帧 paint 前**执行，适合做 scroll/动画同步
+4. `document.write` 在 parse 阶段插入 DOM，会强制 reflow
+
+**经典性能指标（Web Vitals）：**
+
+| 指标 | 含义 | 大厂及格线 |
+|------|------|-----------|
+| **LCP** | 最大内容绘制 | ≤ 2.5s |
+| **INP** | 交互到下一帧（替代 FID） | ≤ 200ms |
+| **CLS** | 布局偏移 | ≤ 0.1 |
+| **TTFB** | 首字节时间 | ≤ 800ms |
+
+**AI 对话项目的渲染热点：**
+
+- 流式 Markdown 每 16ms 更新 → 触发 **Layout + Paint**（若改 `height`/`scrollHeight`）
+- SyntaxHighlighter / KaTeX 首次 mount → **Long Task 50~200ms**
+- 虚拟列表 `measureElement` → 读 `getBoundingClientRect` 触发 **forced synchronous layout**
+
+### 面试满分作答示例
+
+> **面试官：** 从输入 URL 到页面展示，浏览器做了什么？哪些操作会触发回流？
+
+**答：**
+
+完整链路分七步：
+
+1. **DNS 解析** → 2. **TCP/TLS 握手** → 3. **HTTP 请求响应** → 4. **HTML 解析建 DOM**（遇到 CSS 并行建 CSSOM，遇到 JS 可能阻塞）→ 5. **合成 Render Tree** → 6. **Layout 计算盒模型** → 7. **Paint + Composite 上屏**。
+
+触发**回流（Reflow）**的操作：修改 DOM 结构、改几何属性（width/height/padding/margin/font-size）、读 layout 属性（`offsetTop`、`clientWidth`、`getComputedStyle`）、窗口 resize、scroll（部分浏览器）。
+
+**只触发重绘不回流**：改 `color`、`background`、`visibility: hidden`（仍占布局空间）。
+
+**既不回流也不重绘**：改 `transform`、`opacity`——只在 Composite 层处理，GPU 合成。
+
+AI 对话场景优化实践：
+
+```typescript
+// ❌ 流式更新时用 scrollHeight 强刷布局
+container.scrollTop = container.scrollHeight; // 每次读 scrollHeight 触发 layout
+
+// ✅ rAF 批量 + 仅在 near-bottom 时滚
+let pending = false;
+function scheduleScroll(el: HTMLElement) {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(() => {
+    el.scrollTop = el.scrollHeight;
+    pending = false;
+  });
+}
+
+// ✅ 动画/位移用 transform，不走 layout
+.message-enter { transform: translateY(8px); opacity: 0; }
+.message-enter-active { transform: translateY(0); opacity: 1; transition: transform 200ms, opacity 200ms; }
+```
+
+> **追问：** `will-change: transform` 和 `transform: translateZ(0)` 都能开启 GPU 加速，区别是什么？
+
+**答：**
+
+- `transform: translateZ(0)` 是** hack**——强制创建合成层，但层数过多（移动端 > 10 层）反而耗 GPU 内存，且层创建本身有开销。
+- `will-change: transform` 是**提前告知**浏览器下一帧可能变化，浏览器可预先 promote 到合成层；动画结束后应移除，否则层常驻占内存。
+
+正确姿势：**仅在动画期间**加 `will-change`，`transitionend` 后删掉。AI 对话里 streaming 光标闪烁可以 promote 光标元素，而非整段 Markdown 内容。
+
+> **追问：** React 18 并发渲染和浏览器渲染流水线是什么关系？
+
+**答：** 两个独立调度器协作：
+
+- **React Scheduler**：JS 层时间切片，决定何时 reconcile Fiber
+- **浏览器 Event Loop + Rendering Steps**：决定何时 layout/paint
+
+React commit 阶段改 DOM 会触发浏览器 layout；若 render 阶段被高优任务打断，可能出现"Fiber 已更新但未 commit"——此时 DOM 未变，浏览器不会 reflow。`useLayoutEffect` 在 commit 后、paint 前同步执行，适合测量 DOM；`useEffect` 在 paint 后，适合非阻塞副作用。流式场景滚动锚定应放 `useLayoutEffect` 或 rAF，避免用户看到一帧跳动（CLS 劣化）。
+
+---
+
+## 【Agent 与 AI 前沿】Multi-Agent 协作架构
+
+### 核心概念
+
+单 Agent 在复杂任务上容易**上下文爆炸**、**工具调用链过长**、**推理质量下降**。Multi-Agent 把任务拆给多个**角色专精**的 Agent，通过 Orchestrator 协调通信，类似软件工程里的微服务拆分。
+
+```mermaid
+flowchart TB
+    U["用户请求"] --> ORC["Orchestrator<br/>（路由 / 调度）"]
+    ORC --> RA["Research Agent<br/>检索 / 读文档"]
+    ORC --> CA["Coder Agent<br/>写代码 / 调 API"]
+    ORC --> RA2["Reviewer Agent<br/>审查 / 纠错"]
+    RA -->|"Observation"| ORC
+    CA -->|"Code + Result"| ORC
+    RA2 -->|"Approved / Reject"| ORC
+    ORC -->|"Synthesized Answer"| U
+```
+
+### 三种主流协作模式
+
+| 模式 | 拓扑 | 典型场景 | 代表框架 |
+|------|------|----------|----------|
+| **Supervisor** | 星型，中心调度 | 通用任务分解 | LangGraph Supervisor |
+| **Hierarchical** | 树型，Manager → Worker | 大型代码生成 | AutoGen GroupChat |
+| **Peer-to-Peer** | 网状，Agent 互发消息 | 辩论 / 多视角分析 | CrewAI |
+
+### TypeScript 实现：Supervisor 模式
+
+```typescript
+type AgentRole = 'researcher' | 'coder' | 'reviewer';
+
+interface AgentMessage {
+  from: AgentRole | 'user' | 'supervisor';
+  to: AgentRole | 'supervisor' | 'user';
+  content: string;
+  metadata?: Record<string, unknown>;
+}
+
+interface Agent {
+  role: AgentRole;
+  systemPrompt: string;
+  tools: ToolDefinition[];
+  run(input: AgentMessage[]): Promise<AgentMessage>;
+}
+
+class SupervisorOrchestrator {
+  private agents: Map<AgentRole, Agent>;
+  private maxRounds = 6;
+
+  constructor(agents: Agent[]) {
+    this.agents = new Map(agents.map((a) => [a.role, a]));
+  }
+
+  /** 路由：Supervisor LLM 决定下一步交给谁 */
+  private async route(
+    history: AgentMessage[],
+    userGoal: string,
+  ): Promise<AgentRole | 'FINISH'> {
+    const response = await llm.chat.completions.create({
+      model: 'gpt-4o',
+      messages: [
+        {
+          role: 'system',
+          content: `你是任务调度器。根据对话历史，决定下一步：
+- researcher：需要查资料、检索、读文档
+- coder：需要写代码、调 API、执行计算
+- reviewer：需要审查、测试、纠错
+- FINISH：任务已完成，可以回复用户
+
+只输出 JSON：{"next": "researcher"|"coder"|"reviewer"|"FINISH", "reason": "..."}`,
+        },
+        { role: 'user', content: `目标：${userGoal}\n\n历史：${JSON.stringify(history.slice(-4))}` },
+      ],
+      response_format: { type: 'json_object' },
+    });
+
+    const parsed = JSON.parse(response.choices[0]!.message.content!) as {
+      next: AgentRole | 'FINISH';
+    };
+    return parsed.next;
+  }
+
+  async run(userGoal: string): Promise<string> {
+    const history: AgentMessage[] = [
+      { from: 'user', to: 'supervisor', content: userGoal },
+    ];
+
+    for (let round = 0; round < this.maxRounds; round++) {
+      const next = await this.route(history, userGoal);
+      if (next === 'FINISH') break;
+
+      const agent = this.agents.get(next);
+      if (!agent) throw new Error(`Unknown agent: ${next}`);
+
+      const reply = await agent.run(history);
+      history.push(reply);
+
+      // Reviewer 驳回 → 打回 Coder 重做
+      if (
+        next === 'reviewer' &&
+        reply.content.includes('REJECT')
+      ) {
+        history.push({
+          from: 'supervisor',
+          to: 'coder',
+          content: `审查未通过：${reply.content}。请修正。`,
+        });
+      }
+    }
+
+    // 最终汇总
+    const summary = await llm.chat.completions.create({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: '基于各 Agent 产出，生成给用户的最终回复。' },
+        { role: 'user', content: JSON.stringify(history) },
+      ],
+    });
+
+    return summary.choices[0]!.message.content ?? '';
+  }
+}
+```
+
+### 工程挑战与解法
+
+| 挑战 | 问题 | 解法 |
+|------|------|------|
+| **上下文膨胀** | 多 Agent 消息互相传递，token 指数增长 | 每轮只传 summary，不全量 history |
+| **死循环** | A 推 B，B 推 A，永不 FINISH | `maxRounds` + 重复检测（相同 action 3 次 abort） |
+| **成本** | 5 个 Agent × 5 轮 = 25 次 LLM 调用 | 小模型路由 + 大模型执行；缓存 tool result |
+| **可观测性** | 用户不知道 Agent 在干嘛 | 前端 Trace Timeline（Day 3 ReAct UI 扩展） |
+
+### 前端展示 Multi-Agent Trace
+
+```typescript
+type MultiAgentPhase =
+  | { type: 'routing'; target: AgentRole; reason: string }
+  | { type: 'agent_work'; agent: AgentRole; status: 'running' | 'done'; preview: string }
+  | { type: 'final'; content: string };
+
+function MultiAgentTimeline({ phases }: { phases: MultiAgentPhase[] }) {
+  return (
+    <div className="multi-agent-trace">
+      {phases.map((p, i) => {
+        if (p.type === 'routing') {
+          return (
+            <div key={i} className="route-chip">
+              🔀 调度 → {p.target}：{p.reason}
+            </div>
+          );
+        }
+        if (p.type === 'agent_work') {
+          return (
+            <details key={i} open={p.status === 'running'}>
+              <summary>
+                {p.status === 'running' ? '⏳' : '✅'} {p.agent} 工作中
+              </summary>
+              <pre>{p.preview}</pre>
+            </details>
+          );
+        }
+        return null;
+      })}
+    </div>
+  );
+}
+```
+
+### 与单 Agent 选型对比（面试加分）
+
+| 维度 | 单 Agent + Tool Calling | Multi-Agent |
+|------|-------------------------|-------------|
+| 延迟 | 低（1~3 轮） | 高（多轮 × 多 Agent） |
+| 可解释性 | 中 | 高（角色分工清晰） |
+| 复杂任务成功率 | 中 | 高（专精 + 互相审查） |
+| 前端复杂度 | 低 | 高（多阶段 UI、并行 loading） |
+| 适用 | 简单问答、单工具 | 代码生成、调研报告、多步工作流 |
+
+AI 对话项目若升级 Agent 能力，建议从 **Supervisor + 2 Worker**（Research + Code）起步，前端复用 ReAct Trace 组件，SSE 按 `{ agent, phase, chunk }` 分通道推送。
+
+---
+
+## 【AI 智能对话项目·面试深挖】Chat 历史存储：localStorage 偏好 vs Prisma 持久化
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** 你们的聊天记录存在哪里？刷新页面还在吗？为什么不用 IndexedDB 全量缓存？
+
+> **Q2：** localStorage 存了什么？5MB 上限不够存消息怎么办？
+
+> **Q3：** 切换会话时要重新请求 API 吗？有没有做前端缓存避免重复 fetch？
+
+> **Q4：** SSR 环境下读 localStorage 会报错，你们怎么处理的？
+
+> **Q5（终极陷阱）：** 用户 A 在浏览器改了主题，用户 B 登录同一台电脑能看到吗？消息呢？这暴露了什么架构决策？
+
+### ② 核心破题方案（结合 `react-llm-Chat` 真实实现）
+
+**项目采用「双层存储」策略：**
+
+| 数据类型 | 存储层 | 实现位置 | 原因 |
+|----------|--------|----------|------|
+| 主题 / 导航 / 模型选择 | **localStorage** | `AppContext.tsx` | 纯 UI 偏好，体量小，无需服务端 |
+| 默认 System Prompt | **localStorage** | `SystemPrompt.tsx` | 用户个性化，非敏感 |
+| 会话列表 + 消息正文 | **Prisma + SQLite/PostgreSQL** | `/api/chat/list`、`/api/message/list` | 数据量大、需跨设备、可检索 |
+| 运行时 messageList | **React State（内存）** | `AppReducer` | 流式更新高频写入，内存最快 |
+
+**localStorage 初始化（SSR 安全）：**
+
+```typescript
+// AppContext.tsx — lazy initializer 避免 SSR 读 window
+const [state, dispatch] = useReducer(reducer, initialState, () => {
+  if (typeof window !== "undefined" && window.localStorage) {
+    return {
+      ...initialState,
+      themeNode: (localStorage.getItem("themeNode") as "dark" | "light") || initialState.themeNode,
+      displayNavigation: localStorage.getItem("displayNavigation") !== "false",
+      currentModel: localStorage.getItem("currentModel") || initialState.currentModel,
+    };
+  }
+  return initialState;
+});
+
+// 状态变更 → 写回 localStorage
+useEffect(() => {
+  localStorage.setItem("themeNode", state.themeNode);
+}, [state.themeNode]);
+```
+
+**消息加载链路（无本地 DB 缓存）：**
+
+```typescript
+// 选中会话 → GET /api/message/list?chatId=xxx → 全量灌入 messageList
+useEffect(() => {
+  if (!selectedChat?.id) return;
+  fetch(`/api/message/list?chatId=${selectedChat.id}`)
+    .then((res) => res.json())
+    .then(({ data }) => dispatch({ type: ActionType.SET_MESSAGE_LIST, list: data.list }));
+}, [selectedChat?.id]);
+```
+
+**会话列表分页（IntersectionObserver 无限滚动）：**
+
+```typescript
+// ChatList.tsx — pageRef 递增，hasMore 控制
+const res = await fetch(`/api/chat/list?page=${pageRef.current}`);
+// page=1 替换，page>1 concat
+```
+
+**为什么不用 IndexedDB 缓存消息？**
+
+1. **单一数据源**：消息以 Prisma 为准，IDB 缓存需处理**版本冲突**（另一 tab 发了新消息）
+2. **流式写入复杂**：streaming 期间内存 state 是权威，IDB 异步写入可能乱序
+3. **5MB localStorage / 数百 MB IDB** 对长对话仍不够——**服务端裁剪 + DB 持久化**才是正解
+4. 项目规模：个人 Chat App，网络 fetch 延迟可接受；大厂产品可加 **SWR/React Query stale-while-revalidate**
+
+**生产级升级方案（面试加分）：**
+
+```typescript
+// 1. React Query 缓存 messageList，切换会话秒开
+const { data: messages } = useQuery({
+  queryKey: ['messages', chatId],
+  queryFn: () => fetchMessages(chatId),
+  staleTime: 30_000,        // 30s 内切回不 refetch
+  placeholderData: keepPreviousData,
+});
+
+// 2. IndexedDB 只做 offline draft（未发送输入框内容）
+await idb.put('drafts', { chatId, text: inputValue });
+
+// 3. Service Worker 缓存 /api/chat/list 静态壳，离线看历史
+// 4. ETag / If-None-Match 减少重复传输
+```
+
+**多用户 / 多 Tab 一致性：**
+
+- localStorage 是**浏览器级**——换账号消息仍从 API 拉，但 theme/model 会"串"（产品缺陷）
+- 改进：`localStorage` key 加 `userId` 前缀，或用服务端 user preference API
+- 多 Tab：可用 `BroadcastChannel` 同步 `messageList` 变更，避免重复 streaming
+
+### ③ 满分回答话术（可直接背诵）
+
+> "我们项目采用**分层存储**，不是把所有东西塞 localStorage。
+>
+> **localStorage 只存 UI 偏好**：主题 dark/light、侧边栏展开状态、当前选中模型、默认 system prompt——加起来不到 10KB，刷新页面 instant 恢复，不需要等 API。
+>
+> **聊天消息和会话列表走 Prisma 持久化**。选中会话时调 `/api/message/list?chatId=` 拉全量消息进 React state；侧边栏会话列表分页加载，IntersectionObserver 触底加载更多。流式生成期间 messageList 只在内存更新，结束后后端 `finally` 块写入 DB——这是**内存写、DB 落盘**的模式，避免 streaming 时频繁写库。
+>
+> 没上 IndexedDB 缓存消息，原因是：IDB 引入 cache invalidation 复杂度，多 Tab 和流式场景容易不一致；我们的瓶颈在 LLM 延迟而非消息 fetch。若要做优化，我会用 **React Query 做 stale-while-revalidate**——切回最近会话 30 秒内不 refetch，后台静默更新；IndexedDB 只存**未发送草稿**这种小数据。
+>
+> SSR 方面，Next.js 客户端组件用 `typeof window !== 'undefined'` 守卫，reducer 的 lazy initializer 只在浏览器读 localStorage，避免 hydration mismatch。"
+
+---
+
+## 【秋招必考手撕题】函数组合 Compose
+
+> 今日为**前端核心 API 实现日**（Day 5，奇数日）。实现 `compose` / `pipe`，Redux 中间件、lodash/fp 核心原语。
+
+### 题目
+
+实现 `compose(...fns)` 和 `pipe(...fns)`：
+
+- `compose(f, g, h)(x)` 等价于 `f(g(h(x)))`——**从右到左**执行
+- `pipe(f, g, h)(x)` 等价于 `h(g(f(x)))`——**从左到右**执行
+- 支持 TypeScript 类型推导（至少支持同类型 `T → T` 链）
+- 空参数列表：`compose()` 返回恒等函数 `x => x`
+
+### 完整实现
+
+```typescript
+type UnaryFn<T = unknown, R = unknown> = (arg: T) => R;
+
+/** compose: 从右到左，Redux 中间件标准 */
+function compose<T>(...fns: Array<(arg: T) => T>): (arg: T) => T;
+function compose<A, B>(f: (b: B) => A, g: (a: A) => B): (a: A) => A;
+function compose(...fns: UnaryFn[]): UnaryFn {
+  if (fns.length === 0) {
+    return (arg: unknown) => arg;
+  }
+  if (fns.length === 1) {
+    return fns[0]!;
+  }
+  return fns.reduce(
+    (a, b) =>
+      (value: unknown) =>
+        a(b(value)),
+  );
+}
+
+/** pipe: 从左到右，可读性更好 */
+function pipe<T>(...fns: Array<(arg: T) => T>): (arg: T) => T;
+function pipe<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C;
+function pipe(...fns: UnaryFn[]): UnaryFn {
+  if (fns.length === 0) {
+    return (arg: unknown) => arg;
+  }
+  if (fns.length === 1) {
+    return fns[0]!;
+  }
+  return fns.reduce(
+    (a, b) =>
+      (value: unknown) =>
+        b(a(value)),
+  );
+}
+
+// --- 验证 ---
+const add1 = (x: number) => x + 1;
+const double = (x: number) => x * 2;
+const square = (x: number) => x * x;
+
+console.log(compose(square, double, add1)(3)); // square(double(add1(3))) = square(8) = 64
+console.log(pipe(add1, double, square)(3));    // square(double(add1(3))) = 64
+console.log(compose()(42));                    // 42 — 恒等函数
+```
+
+### Redux 中间件中的 compose（面试连环追问）
+
+```typescript
+type MiddlewareAPI<D, S> = {
+  dispatch: D;
+  getState: () => S;
+};
+
+type Middleware<D, S> = (
+  api: MiddlewareAPI<D, S>,
+) => (next: D) => (action: unknown) => unknown;
+
+function applyMiddleware<S, D extends (action: unknown) => unknown>(
+  ...middlewares: Middleware<D, S>[]
+) {
+  return (createStore: (reducer: unknown, preloadedState?: S) => { getState: () => S; dispatch: D }) =>
+    (reducer: unknown, preloadedState?: S) => {
+      const store = createStore(reducer, preloadedState);
+      let dispatch: D = store.dispatch;
+
+      const chain = middlewares.map((mw) => mw({ getState: store.getState, dispatch: () => dispatch }));
+
+      // compose 从右到左包装 dispatch
+      dispatch = compose(...chain)(store.dispatch) as D;
+
+      return { ...store, dispatch };
+    };
+}
+
+// 执行顺序：middleware1 → middleware2 → ... → 原始 dispatch
+// compose(mw1, mw2)(dispatch) = mw1(mw2(dispatch))
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `compose()` 无参数 | 返回 `(x) => x` 恒等函数 |
+| 单函数 `compose(f)` | 直接返回 `f` |
+| 非函数参数 | 运行时报错 `TypeError: fn is not a function` |
+| 异步函数 | 标准 compose 只处理同步；异步需 `pipeAsync` + Promise 链 |
+| `this` 绑定 | 箭头函数或 `.bind()`，compose 不保证 `this` |
+
+### 异步版 pipeAsync（加分项）
+
+```typescript
+type AsyncFn<T, R> = (arg: T) => R | Promise<R>;
+
+function pipeAsync<T>(...fns: AsyncFn<unknown, unknown>[]): (arg: T) => Promise<unknown> {
+  return (input: T) =>
+    fns.reduce<Promise<unknown>>(
+      (promise, fn) => promise.then(fn),
+      Promise.resolve(input),
+    );
+}
+
+// SSE 流处理管道示例
+const processStream = pipeAsync(
+  (res: Response) => res.body!.getReader(),
+  async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    const chunks: string[] = [];
+    const decoder = new TextDecoder();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    return chunks.join('');
+  },
+  (raw: string) => raw.split('\n').filter((line) => line.startsWith('data:')),
+);
+```
+
+### 时空复杂度
+
+- **时间**：O(n)，n = 函数个数，每个函数调用一次
+- **空间**：O(n)，reduce 闭包链深度为 n；可改为循环实现 O(1) 额外空间
+
+```typescript
+// O(1) 空间版本
+function composeIter<T>(...fns: Array<(arg: T) => T>): (arg: T) => T {
+  return (arg: T) => {
+    let result: T = arg;
+    for (let i = fns.length - 1; i >= 0; i--) {
+      result = fns[i]!(result);
+    }
+    return result;
+  };
+}
+```
+
+### 与 AI 对话项目的关联
+
+Middleware 思想贯穿 AI 对话链路：
+
+```typescript
+// 用 pipe 组装 SSE chunk 处理管道
+const handleSSEChunk = pipe(
+  parseSSELine,           // "data: {...}" → object
+  extractDeltaContent,    // object → token string
+  batchTokens(flushMs),   // 16ms 批量
+  appendToMessage(dispatch),
+);
+
+// Redux 中间件类比：logging → tokenBatch → persist
+const chatMiddleware: Middleware = (api) => (next) => (action) => {
+  console.log('[dispatch]', action.type);
+  const result = next(action);
+  if (action.type === 'UPDATE_MESSAGE') {
+    schedulePersist(action.message); // 防抖写 DB
+  }
+  return result;
+};
+```
+
+理解 compose 是从**函数式编程**到 **Redux 中间件 onion 模型**的桥梁——面试手撕 compose 后追问 "Redux 中间件执行顺序"，能答 compose 从右到左就满分。
+
+---
+
