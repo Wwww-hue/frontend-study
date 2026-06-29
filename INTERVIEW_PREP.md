@@ -2420,3 +2420,657 @@ const chatMiddleware: Middleware = (api) => (next) => (action) => {
 
 ---
 
+### 📅 2026-06-29（Day 9）
+
+---
+
+## 【前端核心八股】React Hooks 原理：useState 更新队列与 useEffect 闭包陷阱
+
+### 核心简述
+
+React Hooks 不是语法糖，而是 **Fiber 节点上挂载的链表结构**——每个 Hook 对应一个 `Hook` 对象（`memoizedState` + `next` 指针），按**调用顺序**在 render 阶段依次读取/更新。这就是为什么 Hooks 不能写在条件分支里：顺序变了，链表错位，状态串台。
+
+**useState 底层（简化模型）：**
+
+```typescript
+interface Hook {
+  memoizedState: unknown;       // 当前 state 值
+  baseState: unknown;           // 上次 commit 的 state（用于 Lane 优先级合并）
+  queue: UpdateQueue | null;    // 待处理的 update 环形链表
+  next: Hook | null;            // 下一个 Hook
+}
+
+interface Update<S> {
+  action: S | ((prev: S) => S);
+  lane: Lane;                   // 优先级标记
+  next: Update<S> | null;
+}
+```
+
+**一次 render 内多次 setState 的批处理：**
+
+```typescript
+function Counter() {
+  const [count, setCount] = useState(0);
+
+  const handleClick = () => {
+    setCount((c) => c + 1); // update1 → queue
+    setCount((c) => c + 1); // update2 → queue
+    setCount((c) => c + 1); // update3 → queue
+    // React 18：同一事件内合并，render 一次，count +3
+  };
+}
+```
+
+render 阶段 `processUpdateQueue` 遍历 queue，**函数式更新**按顺序累加；Class 组件时代需 `this.setState` 合并对象，Hooks 时代函数式 updater 是正确姿势。
+
+**useEffect 执行时机（Commit 阶段）：**
+
+| 阶段 | 时机 | 用途 |
+|------|------|------|
+| `useLayoutEffect` | DOM 变更后、**paint 前**同步执行 | 测量 DOM、同步改 scroll |
+| `useEffect` | paint **后**异步调度 | 订阅、fetch、非阻塞副作用 |
+
+**经典闭包陷阱（AI 对话必考）：**
+
+```typescript
+function ChatStream({ chatId }: { chatId: string }) {
+  const [tokens, setTokens] = useState<string[]>([]);
+
+  useEffect(() => {
+    const es = new EventSource(`/api/chat/stream?chatId=${chatId}`);
+    es.onmessage = (e) => {
+      setTokens((prev) => [...prev, e.data]); // ✅ 函数式更新，不依赖闭包里的 tokens
+    };
+    return () => es.close();
+  }, [chatId]); // ✅ chatId 变化时重建订阅
+
+  // ❌ 陷阱：依赖 [] 但回调里读 tokens
+  useEffect(() => {
+    const timer = setInterval(() => {
+      console.log(tokens.length); // 永远是初始值 0！
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []); // tokens 不在 deps → 闭包捕获 mount 时的 tokens
+}
+```
+
+**useRef vs useState：**
+
+| | useState | useRef |
+|---|----------|--------|
+| 变更触发 re-render | ✅ | ❌ |
+| 跨 render 持久化 | ✅ | ✅ |
+| 典型用途 | UI 状态 | DOM 引用、stopFlag、AbortController |
+| AI 对话场景 | messageList | `stopRef.current = true` 中止 SSE |
+
+项目 `ChatInput.tsx` 用 `stopRef` 而非 state 存中断标志——因为 stop 不需要触发 UI 重渲染，且要在 `reader.read()` 循环里**同步读取**最新值，避免 setState 异步批处理延迟。
+
+### 面试满分作答示例
+
+> **面试官：** useState 和 useRef 有什么区别？为什么 SSE 流式场景常用 ref 存 abort 标志？
+
+**答：**
+
+`useState` 变更会调度 re-render，值存在 Fiber Hook 的 `memoizedState` 上；`useRef` 变更只改 `.current`，不触发 render，值存在 ref 对象上（跨 render 同一引用）。
+
+SSE 中断场景用 ref 的三个原因：
+
+1. **同步可读**：`reader.read()` 循环是 async 的，每次迭代需立即读 stop 标志；state 要等下一次 render 才更新，循环内读到的是旧值。
+2. **避免无效 render**：stop 是内部控制流标志，不需要 UI 展示，用 state 会多一次无意义 render。
+3. **与 AbortController 配合**：ref 存 controller 实例，stop 按钮 `onClick={() => abortRef.current?.abort()}` 直接操作，无需等 React 调度。
+
+> **追问：** useEffect 依赖数组为空 `[]`，但 effect 里用了 props，会有什么问题？
+
+**答：** 闭包捕获 mount 时的 props 快照——**Stale Closure**。例如 chatId 从 A 切到 B，若 effect deps 是 `[]`，SSE 仍订阅 A 的流，token 写入错误会话（串台 bug）。
+
+修复：deps 加 `[chatId]`，或 effect 内用 ref 存最新 chatId（`chatIdRef.current = chatId`），回调读 ref。我们项目切换会话时 `useEffect` 监听 `selectedChat` 设 `stopRef=true` + deps 含 chatId，双保险防串台。
+
+> **追问：** React 18 Strict Mode 为什么 useEffect 执行两次？
+
+**答：** 开发环境故意 **mount → unmount → remount**，暴露缺少 cleanup 的副作用 bug（未关闭的 SSE、未清除的 timer）。生产环境只执行一次。写 effect 必须 return cleanup，否则 Dev 下会看到双份订阅——这正是 Strict Mode 的设计目的。
+
+---
+
+## 【Agent 与 AI 前沿】MCP（Model Context Protocol）：AI 连接外部世界的标准协议
+
+### 核心概念
+
+MCP（Anthropic 2024 提出，现已成为行业事实标准）定义了 **LLM 应用 ↔ 外部工具/数据源** 的统一通信协议，类似 USB-C——以前每个 Agent 框架各自实现 Tool Calling 格式，MCP 提供标准化的 **Resources（读）+ Tools（写/执行）+ Prompts（模板）** 三原语。
+
+```mermaid
+flowchart LR
+    subgraph Host["MCP Host（Cursor / Claude Desktop / 你的 Chat App）"]
+        Client["MCP Client"]
+    end
+
+    subgraph Server1["MCP Server: filesystem"]
+        FS["read_file / write_file / list_dir"]
+    end
+
+    subgraph Server2["MCP Server: postgres"]
+        DB["query / schema"]
+    end
+
+    subgraph Server3["MCP Server: github"]
+        GH["create_pr / search_code"]
+    end
+
+    Client <-->|JSON-RPC 2.0| Server1
+    Client <-->|JSON-RPC 2.0| Server2
+    Client <-->|JSON-RPC 2.0| Server3
+    Client --> LLM["LLM 推理"]
+```
+
+### 与 OpenAI Tool Calling 的对比
+
+| 维度 | OpenAI Function Calling | MCP |
+|------|-------------------------|-----|
+| 协议层 | 厂商私有 API 字段 | 开放标准 JSON-RPC |
+| 服务端 | 自建 Orchestrator 调 HTTP | 独立 MCP Server 进程 |
+| 资源读取 | 需自己封装为 tool | 原生 `resources/list` + `resources/read` |
+| 可组合性 | 单后端 monolith | 多 Server 热插拔 |
+| 传输 | HTTP SSE | stdio / HTTP SSE / WebSocket |
+
+### MCP Server 核心接口（TypeScript SDK）
+
+```typescript
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+
+const server = new Server(
+  { name: 'chat-knowledge-base', version: '1.0.0' },
+  { capabilities: { tools: {}, resources: {} } },
+);
+
+// 声明可用工具
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [
+    {
+      name: 'search_chat_history',
+      description: '按关键词搜索用户历史对话',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '搜索关键词' },
+          chatId: { type: 'string', description: '限定会话 ID，可选' },
+        },
+        required: ['query'],
+      },
+    },
+  ],
+}));
+
+// 声明可读资源
+server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+  resources: [
+    {
+      uri: 'chat://sessions',
+      name: 'All Chat Sessions',
+      mimeType: 'application/json',
+    },
+  ],
+}));
+
+server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
+  if (req.params.uri === 'chat://sessions') {
+    const sessions = await prisma.chat.findMany({ select: { id: true, title: true } });
+    return {
+      contents: [{ uri: req.params.uri, mimeType: 'application/json', text: JSON.stringify(sessions) }],
+    };
+  }
+  throw new Error(`Unknown resource: ${req.params.uri}`);
+});
+
+// 执行工具
+server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  if (req.params.name === 'search_chat_history') {
+    const { query, chatId } = req.params.arguments as { query: string; chatId?: string };
+    const results = await searchMessages(query, chatId);
+    return { content: [{ type: 'text', text: JSON.stringify(results) }] };
+  }
+  throw new Error(`Unknown tool: ${req.params.name}`);
+});
+
+// 启动：stdio 传输（Cursor 等 IDE 通过子进程通信）
+const transport = new StdioServerTransport();
+await server.connect(transport);
+```
+
+### MCP Client 集成到 AI 对话前端
+
+```typescript
+interface MCPClientConfig {
+  servers: Array<{ name: string; command: string; args: string[] }>;
+}
+
+class ChatMCPBridge {
+  private clients = new Map<string, MCPClient>();
+
+  async connectAll(config: MCPClientConfig): Promise<void> {
+    for (const srv of config.servers) {
+      const client = new MCPClient();
+      await client.connect(new StdioClientTransport({
+        command: srv.command,
+        args: srv.args,
+      }));
+      this.clients.set(srv.name, client);
+    }
+  }
+
+  /** 聚合所有 Server 的 tools，转为 OpenAI 兼容格式发给 LLM */
+  async aggregateToolsForLLM(): Promise<ToolDefinition[]> {
+    const all: ToolDefinition[] = [];
+    for (const [serverName, client] of this.clients) {
+      const { tools } = await client.listTools();
+      for (const t of tools) {
+        all.push({
+          type: 'function',
+          function: {
+            name: `${serverName}__${t.name}`, // 命名空间防冲突
+            description: t.description ?? '',
+            parameters: t.inputSchema,
+          },
+        });
+      }
+    }
+    return all;
+  }
+
+  /** LLM 返回 tool_call 后，路由到对应 MCP Server 执行 */
+  async executeToolCall(compositeName: string, args: Record<string, unknown>) {
+    const [serverName, toolName] = compositeName.split('__');
+    const client = this.clients.get(serverName!);
+    if (!client) throw new Error(`MCP server not found: ${serverName}`);
+    return client.callTool({ name: toolName!, arguments: args });
+  }
+}
+```
+
+### 工程实践要点（面试加分）
+
+| 要点 | 说明 |
+|------|------|
+| **权限隔离** | 每个 MCP Server 独立进程，filesystem server 只读目录白名单 |
+| **stdio vs HTTP** | IDE 集成用 stdio；Web Chat 用 HTTP SSE Transport |
+| **Tool 命名空间** | 多 Server 时 `serverName__toolName` 防冲突 |
+| **Resources 缓存** | `resources/read` 结果可 SWR 缓存，减少重复 IO |
+| **与 RAG 关系** | MCP Resources 是"结构化读"，RAG 是"语义检索"，可组合 |
+
+AI 对话项目升级路径：现有 OpenAI Tool Calling → 引入 MCP Client 聚合 GitHub/DB/Filesystem Server → 前端 Trace UI 展示 `{ server, tool, args, result }` 卡片，复用 Day 3 ReAct Timeline 组件。
+
+---
+
+## 【AI智能对话项目·面试深挖】多附件上传、文档解析与 Token 预算智能截断
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** 用户上传 PDF/DOCX 附件，前端怎么解析？为什么不在后端解析？
+
+> **Q2：** 10 个附件每个 5 万字，怎么保证不超模型上下文？截断策略是什么？
+
+> **Q3：** JSON 附件截断后变成非法 JSON，模型 parse 失败怎么办？
+
+> **Q4：** PDF 抽取出来全是乱码和 `\uFFFD`，你怎么处理？
+
+> **Q5（终极陷阱）：** 界面上用户看到自己输入的"帮我总结"，但发给模型的 prompt 里还有整份 PDF——DB 存的是哪个版本？会不会 DB 膨胀？
+
+### ② 核心破题方案（结合 `react-llm-Chat` 真实实现）
+
+**双层消息设计（`userMessagePayload.ts`）：**
+
+| 存储内容 | 格式 | 用途 |
+|----------|------|------|
+| DB / UI 展示 | `__CGPT_USER_FILE_V1__` + JSON `{ v:2, files:[], userText }` | 界面只显示 `userText`，附件名展示在 MessageList |
+| 发给 LLM | `userMessageToModelContent()` 展开为完整 prompt | 含附件全文 + 用户说明 |
+
+```typescript
+// V2 多文件 payload
+export function buildUserMessageWithFiles(payload: {
+  files: { name: string; fileContent: string }[];
+  userText: string;
+}): string {
+  return USER_MSG_WITH_FILE_PREFIX + JSON.stringify({ v: 2, ...payload });
+}
+
+// 模型侧展开
+export function userMessageToModelContent(content: string): string {
+  const v2 = tryParseV2(content);
+  if (v2) {
+    const blocks = v2.files.map((f, i) => `【附件 ${i + 1}：${f.name}】\n${f.fileContent}`);
+    return `以下是用户上传的 ${v2.files.length} 个附件：\n\n${blocks.join("\n\n")}\n\n用户的说明：${v2.userText}`;
+  }
+  return content;
+}
+```
+
+**前端文档解析（`documentDeepParse.ts`）：**
+
+```typescript
+// DOCX：JSZip 解压 → 解析 word/document.xml → 按 w:p 段落提取
+export async function parseDocxParagraphs(file: File): Promise<string> {
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
+  const xmlStr = await zip.file("word/document.xml")!.async("string");
+  const doc = new DOMParser().parseFromString(xmlStr, "application/xml");
+  const paragraphs = doc.getElementsByTagNameNS(WORD_NS, "p");
+  // collectParagraphPlainText 递归提取 w:t 文本节点
+  return lines.join("\n\n");
+}
+
+// PDF：pdfjs-dist + Web Worker 逐页抽取 + denoisePdfText 去噪
+export async function parsePdfExtractAndDenoise(file: File): Promise<string> {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${VERSION}/build/pdf.worker.min.mjs`;
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  // 逐页 getTextContent → join → denoisePdfText（合并连字符断行、去零宽字符）
+}
+```
+
+**为什么前端解析？** 减轻服务端 CPU、即时预览 token 估算、解析失败用户当场感知。代价是大文件阻塞主线程——生产可加 Web Worker  offload。
+
+**Token 预算智能截断（`attachmentContentFit.ts`）：**
+
+```typescript
+export const ATTACHMENTS_MAX_TOTAL_TOKENS = 50_000;
+
+// 按扩展名分策略
+switch (ext) {
+  case ".json": return fitJsonRawTokens(...);   // 保留完整数组元素/对象键值对
+  case ".csv":  return fitCsvRawTokens(...);    // 按行截断，保留表头
+  case ".pdf":
+  case ".md":
+  case ".txt":  return fitProseRawTokens(...); // 段落边界截断
+}
+
+// 多附件 FIFO 分配总预算
+export function fitMultipleAttachmentsToBudget(items, options) {
+  let remaining = maxTotal; // 50K
+  for (const item of items) {
+    const fit = fitAttachmentContent(item.text, item.fileExtension, { maxTokens: remaining });
+    remaining -= fit.approxTokens;
+    // 预算耗尽 → 后续附件替换为 placeholder 提示
+  }
+}
+```
+
+**JSON 结构保持截断（面试亮点）：**
+
+```typescript
+// 数组：二分查找最多能保留几个完整元素
+let lo = 0, hi = data.length;
+while (lo < hi) {
+  const mid = Math.ceil((lo + hi) / 2);
+  const candidate = JSON.stringify(data.slice(0, mid), null, 2) + suffix(mid);
+  if (estimateTokens(candidate) <= maxTokens) lo = mid;
+  else hi = mid - 1;
+}
+// 输出仍是合法 JSON + 注释 "[已截断：JSON 数组保留 50/200 项，均为完整元素]"
+```
+
+**PDF 乱码行过滤：**
+
+```typescript
+function filterPdfNoiseLines(text: string): string {
+  const isJunkLine = (line: string): boolean => {
+    if ((line.match(/\uFFFD/g) ?? []).length / line.length > 0.12) return true; // 替换字符过多
+    if (ctrlChars / line.length > 0.08) return true;
+    if (line.length > 24 && letters / line.length < 0.2) return true; // 无有效字母
+    return false;
+  };
+  // 过滤后若剩余 < 8% 原文，回退用原文（避免过度过滤）
+}
+```
+
+**ChatInput 集成流程：**
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant CI as ChatInput
+    participant DP as documentDeepParse
+    participant AF as attachmentContentFit
+    participant API as /api/chat
+
+    U->>CI: 选择 PDF + DOCX + JSON
+    CI->>DP: parsePdf / parseDocx
+    DP-->>CI: 纯文本
+    CI->>AF: fitMultipleAttachmentsToBudget(50K)
+    AF-->>CI: 截断后文本 + truncated 标记
+    CI->>CI: buildUserMessageWithFiles → dispatch SEND
+    CI->>API: messages（modelContent 展开后）
+    API->>API: cropChatMessagesForApi 二次裁剪
+```
+
+### ③ 满分回答话术（可直接背诵）
+
+> "附件链路分四段：**解析 → 预算截断 → 双层存储 → API 二次裁剪**。
+>
+> 解析在前端：`DOCX` 用 JSZip 解 `word/document.xml` 按段落提取；`PDF` 用 pdfjs-dist Worker 逐页抽文本，再 `denoisePdfText` 处理连字符断行和零宽字符。解析完立刻调 `fitMultipleAttachmentsToBudget`，在 **50K token 总预算**内按 FIFO 分配——靠前的附件优先占满额度。
+>
+> 截断不是无脑 `slice(0, N)`：`JSON` 用二分保留最多完整数组元素/对象键值对，输出仍是合法 JSON；`CSV` 按行截断保留表头；散文/PDF 优先在 `\n\n` 段落边界截断，末尾加 `[已截断：...]` 注释告知模型。
+>
+> 存储上用 **payload 前缀分离**：DB 存 `__CGPT_USER_FILE_V1__` + JSON，UI 只展示 `userText` 和附件名；真正发给模型时 `userMessageToModelContent()` 展开全文。这样 DB 不会存两份，界面也干净。
+>
+> 后端 `cropChatMessagesForApi` 还会对整个 messages 做二次裁剪——附件预算和对话历史预算**独立计算再合并**，双保险不超窗口。若面试官追问大文件性能，我会说下一步把 pdfjs 解析移到 Web Worker，并加解析进度条。"
+
+---
+
+## 【秋招必考手撕题】debounce 与 throttle 原生实现
+
+> 今日为**前端核心 API 实现日**（Day 9，奇数日）。大厂必考：输入框搜索防抖、滚动/resize 节流、SSE token 批量合并的底层原语。
+
+### 题目
+
+实现 `debounce(fn, delay, options?)` 和 `throttle(fn, interval, options?)`：
+
+- **debounce**：连续触发只执行最后一次（或 leading 立即执行）
+- **throttle**：interval 内最多执行一次（或 trailing 补执行）
+- 支持 `cancel()` 取消待执行的调用
+- TypeScript 完整类型
+
+### 完整实现
+
+```typescript
+type AnyFn = (...args: never[]) => unknown;
+
+interface DebounceOptions {
+  /** 是否在延迟开始前立即调用一次 */
+  leading?: boolean;
+  /** 是否在延迟结束后调用（默认 true） */
+  trailing?: boolean;
+}
+
+interface DebouncedFn<F extends AnyFn> {
+  (...args: Parameters<F>): void;
+  cancel: () => void;
+}
+
+function debounce<F extends AnyFn>(
+  fn: F,
+  delay: number,
+  options: DebounceOptions = {},
+): DebouncedFn<F> {
+  const { leading = false, trailing = true } = options;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastArgs: Parameters<F> | null = null;
+  let invoked = false;
+
+  const invoke = (args: Parameters<F>) => {
+    fn(...args);
+    invoked = true;
+  };
+
+  const debounced = (...args: Parameters<F>) => {
+    lastArgs = args;
+
+    const isFirstCall = !timer && !invoked;
+
+    if (timer) clearTimeout(timer);
+
+    if (leading && isFirstCall) {
+      invoke(args);
+    }
+
+    timer = setTimeout(() => {
+      timer = null;
+      if (trailing && lastArgs && !(leading && invoked)) {
+        invoke(lastArgs);
+      }
+      invoked = false;
+      lastArgs = null;
+    }, delay);
+  };
+
+  debounced.cancel = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    lastArgs = null;
+    invoked = false;
+  };
+
+  return debounced;
+}
+
+interface ThrottleOptions {
+  /** 是否在 interval 开始时立即执行 */
+  leading?: boolean;
+  /** 是否在 interval 结束后补执行最后一次 */
+  trailing?: boolean;
+}
+
+interface ThrottledFn<F extends AnyFn> {
+  (...args: Parameters<F>): void;
+  cancel: () => void;
+}
+
+function throttle<F extends AnyFn>(
+  fn: F,
+  interval: number,
+  options: ThrottleOptions = {},
+): ThrottledFn<F> {
+  const { leading = true, trailing = true } = options;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastArgs: Parameters<F> | null = null;
+  let lastInvokeTime = 0;
+
+  const invoke = (args: Parameters<F>, now: number) => {
+    lastInvokeTime = now;
+    fn(...args);
+  };
+
+  const throttled = (...args: Parameters<F>) => {
+    const now = Date.now();
+    lastArgs = args;
+
+    if (!lastInvokeTime && !leading) {
+      lastInvokeTime = now;
+    }
+
+    const remaining = interval - (now - lastInvokeTime);
+
+    if (remaining <= 0 || remaining > interval) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      invoke(args, now);
+      lastArgs = null;
+    } else if (trailing && !timer) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (lastArgs) {
+          invoke(lastArgs, Date.now());
+          lastArgs = null;
+        }
+      }, remaining);
+    }
+  };
+
+  throttled.cancel = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    lastArgs = null;
+    lastInvokeTime = 0;
+  };
+
+  return throttled;
+}
+```
+
+### 验证用例
+
+```typescript
+// debounce：输入停止 300ms 后搜索
+const search = debounce((q: string) => console.log('search:', q), 300);
+search('a'); search('ab'); search('abc'); // 只输出 search: abc
+
+// throttle：scroll 16ms 内最多更新一次虚拟列表
+const onScroll = throttle(() => updateVisibleRange(), 16, { trailing: true });
+
+// leading debounce：按钮防连点，首次立即执行，300ms 内忽略
+const submit = debounce(handleSubmit, 300, { leading: true, trailing: false });
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `delay = 0` | 退化为 `setTimeout(fn, 0)`，仍走 macrotask |
+| 组件 unmount | 调 `debounced.cancel()` 清 timer，防内存泄漏 |
+| `this` 绑定 | 用普通 function 或 `.bind()`；箭头函数继承外层 this |
+| leading + trailing 同开 | 一次 burst 最多执行两次（头 + 尾） |
+| throttle 首次调用 | `leading=true` 立即执行；`leading=false` 等第一个 interval |
+
+### 时空复杂度
+
+- **debounce**：每次调用 O(1)，clearTimeout + setTimeout；空间 O(1)
+- **throttle**：每次调用 O(1)；trailing 模式额外一个 timer；空间 O(1)
+
+### debounce vs throttle 选型（面试连环追问）
+
+| 场景 | 选型 | 原因 |
+|------|------|------|
+| 搜索框输入 | debounce 300ms | 等用户停手再请求 |
+| 窗口 resize | throttle 100ms | 持续触发，需均匀采样 |
+| SSE token 批量 | throttle 16ms | 对齐浏览器帧率，均匀更新 |
+| 保存草稿 | debounce 1000ms | 减少 IDB/API 写入 |
+| 滚动加载更多 | throttle 200ms | 触底检测不需每像素触发 |
+
+### 与 AI 对话项目的关联
+
+项目 SSE token 批量合并本质是 **trailing throttle**：
+
+```typescript
+function createTokenBatcher(onFlush: (chunk: string) => void, intervalMs = 16) {
+  let buffer = '';
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (buffer) onFlush(buffer);
+    buffer = '';
+    timer = null;
+  };
+
+  return {
+    push(token: string) {
+      buffer += token;
+      if (!timer) {
+        timer = setTimeout(flush, intervalMs); // trailing throttle
+      }
+    },
+    flush, // 流结束时手动 flush
+    cancel: () => { if (timer) clearTimeout(timer); buffer = ''; timer = null; },
+  };
+}
+```
+
+搜索历史对话若加本地 filter，用 debounce 300ms；虚拟列表 scroll 用 throttle 16ms——两个原语覆盖 AI Chat 90% 的性能优化场景。
+
+---
+
