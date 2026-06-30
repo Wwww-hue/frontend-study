@@ -3074,3 +3074,671 @@ function createTokenBatcher(onFlush: (chunk: string) => void, intervalMs = 16) {
 
 ---
 
+### 📅 2026-06-30（Day 10）
+
+---
+
+## 【前端核心八股】CORS 跨域机制与浏览器同源策略
+
+### 核心简述
+
+**同源策略（Same-Origin Policy）** 是浏览器最核心的安全沙箱：脚本只能访问与其来源（`protocol + host + port`）相同的 DOM、Cookie、LocalStorage 和 HTTP 响应。AI 对话项目前端跑在 `localhost:3000`，API 若在另一域名，Fetch 会被浏览器拦截——除非服务端显式放行 **CORS（Cross-Origin Resource Sharing）**。
+
+**什么是"跨域"？**
+
+| URL A | URL B | 是否跨域 | 原因 |
+|-------|-------|----------|------|
+| `https://a.com/page` | `https://a.com/api` | ❌ 同源 | 协议/域名/端口相同 |
+| `https://a.com` | `http://a.com` | ✅ 跨域 | 协议不同 |
+| `https://a.com` | `https://b.com` | ✅ 跨域 | 域名不同 |
+| `https://a.com:443` | `https://a.com:8080` | ✅ 跨域 | 端口不同 |
+
+**简单请求 vs 预检请求（Preflight）：**
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Server (api.example.com)
+
+    Note over B,S: 简单请求：GET/POST + 简单 Header
+    B->>S: GET /chat (Origin: localhost:3000)
+    S-->>B: 200 + Access-Control-Allow-Origin: *
+
+    Note over B,S: 预检请求：PUT/DELETE 或自定义 Header
+    B->>S: OPTIONS /chat (Access-Control-Request-Method: POST)
+    S-->>B: 204 + Allow-Origin/Methods/Headers
+    B->>S: POST /chat (带 Authorization)
+    S-->>B: 200 + SSE stream
+```
+
+| 类型 | 触发条件 | 浏览器行为 |
+|------|----------|------------|
+| **简单请求** | GET/HEAD/POST + 简单 Content-Type（`text/plain`/`form`/`json`） | 直接发，检查响应头 |
+| **预检请求** | 自定义 Header（`Authorization`）、`PUT/DELETE`、非简单 Content-Type | 先发 `OPTIONS`，通过后再发真实请求 |
+
+**关键响应头：**
+
+```typescript
+// Next.js API Route 中配置 CORS（生产环境应白名单，勿用 * + credentials）
+const corsHeaders = {
+  'Access-Control-Allow-Origin': 'https://your-chat-app.com', // 或动态 echo Origin
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Credentials': 'true', // 允许带 Cookie
+  'Access-Control-Max-Age': '86400',            // 预检缓存 24h
+};
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: corsHeaders });
+}
+```
+
+**Credentials 模式的坑：**
+
+- `fetch(url, { credentials: 'include' })` 带 Cookie 时，`Allow-Origin` **不能是 `*`**，必须是具体域名
+- 响应还需 `Access-Control-Allow-Credentials: true`
+- 第三方 Cookie 在 Chrome 已逐步禁用（SameSite=Lax/Strict 是常态）
+
+**SSE / 流式响应的 CORS 特殊性：**
+
+AI 对话 SSE 流是**长连接**，浏览器对 `text/event-stream` 和 `text/plain` 流式 body 同样执行 CORS 检查——**响应头必须在 stream 开始前返回**。Next.js `ReadableStream` Response 的 headers 在 `return new Response(stream, { headers })` 时一次性设置，没问题；但若用 Nginx 反代，需关闭 buffering（`proxy_buffering off`），否则 CORS 头延迟导致客户端报错。
+
+**与 AI 对话项目的关联：**
+
+本项目前后端同域（Next.js App Router `/api/chat`），**不存在浏览器 CORS 问题**——Fetch 同源。面试时要主动说：生产若拆微服务（前端 CDN + 独立 LLM Gateway），需在 Gateway 层统一加 CORS；SSE 场景特别注意 `OPTIONS` 预检和 `proxy_buffering off`。
+
+### 面试满分作答示例
+
+> **面试官：** 跨域是什么？JSONP 和 CORS 有什么区别？为什么 Cookie 跨域这么麻烦？
+
+**答：**
+
+跨域是浏览器同源策略阻止脚本读取不同源 HTTP 响应的安全机制——**网络请求其实发出去了**，是 JS 读响应时被拦。
+
+**JSONP** 利用 `<script src="跨域URL?callback=xxx">` 不受同源限制，服务端返回 `xxx({data})` 回调——只能 GET、无 Header 自定义、有 XSS 注入风险，已被 CORS 取代。
+
+**CORS** 是 W3C 标准：服务端通过响应头声明"我允许哪些 Origin 读我"：
+
+1. 简单请求：浏览器带 `Origin` 头，服务端回 `Access-Control-Allow-Origin`
+2. 非简单请求：先发 OPTIONS 预检，服务端回 Allow-Methods/Headers，通过后再发真实请求
+3. 带 Cookie：`credentials: 'include'` + 具体 Origin（不能 `*`）+ `Allow-Credentials: true`
+
+Cookie 跨域麻烦因为 Cookie 是**浏览器自动附加**的凭证，SameSite 默认 Lax 阻止跨站 POST 带 Cookie；跨域场景需显式 `SameSite=None; Secure`，且服务端 CORS 白名单必须精确匹配——否则 CSRF 面扩大。
+
+> **追问：** 前端 `fetch('/api/chat')` 报 CORS error，怎么排查？
+
+**答：**
+
+1. DevTools Network 看是否有 **OPTIONS 预检失败**（4xx/无 CORS 头）
+2. 对比 Request Headers 的 `Origin` 和 Response 的 `Allow-Origin` 是否匹配
+3. 若带 `Authorization`，检查 `Allow-Headers` 是否包含
+4. 若 SSE 流中途断：查 Nginx/CDN 是否缓冲了响应头
+5. 同域项目报 CORS：多半是**代理配置错误**或请求被 redirect 到跨域 URL
+
+生产 AI Chat 建议：**BFF 同域聚合**（Next.js API Route 代理 LLM），前端永不直连第三方 LLM 域名——CORS、API Key 泄露、Rate Limit 全在服务端收口。
+
+---
+
+## 【Agent 与 AI 前沿】Plan-and-Execute：先规划再执行的 Agent 架构
+
+### 核心概念
+
+ReAct 是"边想边做"，Tool Calling 是"直接调工具"——面对**长流程任务**（写完整项目、做调研报告、多文件代码重构），两者容易**步骤遗漏**或**上下文漂移**。Plan-and-Execute 把任务拆成两阶段：
+
+1. **Planner**：根据目标生成**结构化计划**（步骤列表，每步有输入/输出/依赖）
+2. **Executor**：逐步执行计划，每步可调 Tool / 子 Agent，结果回写 Planner 决定是否 replan
+
+```mermaid
+flowchart TB
+    U["用户：帮我实现 SSE 断线重连"] --> P["Planner LLM"]
+    P --> PLAN["Plan JSON<br/>Step1: 分析现有 SSE 代码<br/>Step2: 设计 cursor 协议<br/>Step3: 实现前端重连<br/>Step4: 写测试"]
+    PLAN --> E1["Executor: Step1<br/>read_file + grep"]
+    E1 --> O1["Observation: ChatInput.tsx 用 fetch stream"]
+    O1 --> E2["Executor: Step2<br/>设计 generationId + offset"]
+    E2 --> O2["Observation: 方案文档"]
+    O2 --> E3["Executor: Step3<br/>coder agent 写代码"]
+    E3 --> R["Replanner: 是否调整计划？"]
+    R -->|需调整| P
+    R -->|完成| F["Final Answer"]
+```
+
+### 与 ReAct / Multi-Agent 的对比
+
+| 维度 | ReAct | Multi-Agent | Plan-and-Execute |
+|------|-------|-------------|------------------|
+| 规划方式 | 隐式，逐步涌现 | Supervisor 动态路由 | **显式 Plan 先行** |
+| 可预测性 | 低 | 中 | **高**（步骤可展示给用户） |
+| 适合任务 | 2~5 步推理 | 多角色协作 | **10+ 步长流程** |
+| 前端 UI | Thought 流 | Agent Timeline | **Plan Checklist + 进度条** |
+| 失败恢复 | 重试当前 step | 换 Agent | **Replanner 局部改计划** |
+
+### TypeScript 实现：Planner + Executor
+
+```typescript
+interface PlanStep {
+  id: string;
+  title: string;
+  description: string;
+  dependsOn: string[];       // 依赖的前序 step id
+  status: 'pending' | 'running' | 'done' | 'failed';
+  result?: string;
+}
+
+interface Plan {
+  goal: string;
+  steps: PlanStep[];
+  version: number;           // replan 时递增
+}
+
+const PLANNER_PROMPT = `你是任务规划器。将用户目标拆成 3~8 个可执行步骤，输出 JSON：
+{
+  "steps": [
+    { "id": "s1", "title": "...", "description": "...", "dependsOn": [] },
+    { "id": "s2", "title": "...", "description": "...", "dependsOn": ["s1"] }
+  ]
+}
+规则：每步单一职责、可验证；依赖关系无环。`;
+
+async function createPlan(userGoal: string): Promise<Plan> {
+  const response = await llm.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [
+      { role: 'system', content: PLANNER_PROMPT },
+      { role: 'user', content: userGoal },
+    ],
+    response_format: { type: 'json_object' },
+  });
+
+  const parsed = JSON.parse(response.choices[0]!.message.content!) as {
+    steps: Omit<PlanStep, 'status'>[];
+  };
+
+  return {
+    goal: userGoal,
+    version: 1,
+    steps: parsed.steps.map((s) => ({ ...s, status: 'pending' as const })),
+  };
+}
+
+async function executeStep(
+  step: PlanStep,
+  priorResults: Map<string, string>,
+  tools: ToolRegistry,
+): Promise<string> {
+  const context = step.dependsOn
+    .map((id) => `[${id}]: ${priorResults.get(id) ?? 'N/A'}`)
+    .join('\n');
+
+  // Executor 用 ReAct 或 Tool Calling 完成单步
+  const response = await llm.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [
+      {
+        role: 'system',
+        content: `执行计划步骤。前序结果：\n${context}\n\n当前步骤：${step.title}\n${step.description}`,
+      },
+    ],
+    tools: tools.toOpenAISchema(),
+    tool_choice: 'auto',
+  });
+
+  // ... tool call loop（同 Day 1 Tool Calling）
+  return extractFinalAnswer(response);
+}
+
+async function planAndExecute(
+  userGoal: string,
+  tools: ToolRegistry,
+  maxReplans = 2,
+): Promise<{ plan: Plan; answer: string }> {
+  let plan = await createPlan(userGoal);
+  const results = new Map<string, string>();
+
+  for (let replan = 0; replan <= maxReplans; replan++) {
+    for (const step of plan.steps) {
+      if (step.status === 'done') continue;
+
+      // 检查依赖是否满足
+      const depsReady = step.dependsOn.every(
+        (id) => plan.steps.find((s) => s.id === id)?.status === 'done',
+      );
+      if (!depsReady) continue;
+
+      step.status = 'running';
+      try {
+        const result = await executeStep(step, results, tools);
+        step.result = result;
+        step.status = 'done';
+        results.set(step.id, result);
+      } catch (err) {
+        step.status = 'failed';
+        // Replanner：失败步骤触发局部重规划
+        plan = await replanFromFailure(plan, step, err);
+        plan.version++;
+        break;
+      }
+    }
+
+    if (plan.steps.every((s) => s.status === 'done')) {
+      const answer = await synthesizeAnswer(plan, results);
+      return { plan, answer };
+    }
+  }
+
+  throw new Error('Plan-and-Execute exceeded max replans');
+}
+
+async function replanFromFailure(
+  plan: Plan,
+  failedStep: PlanStep,
+  error: unknown,
+): Promise<Plan> {
+  const response = await llm.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [{
+      role: 'user',
+      content: `计划执行失败。原 Plan：${JSON.stringify(plan.steps)}\n失败步骤：${failedStep.id}\n错误：${error}\n请输出修正后的 steps JSON。`,
+    }],
+    response_format: { type: 'json_object' },
+  });
+  const { steps } = JSON.parse(response.choices[0]!.message.content!);
+  return { ...plan, steps: steps.map((s: PlanStep) => ({ ...s, status: 'pending' })) };
+}
+```
+
+### 前端 Plan Checklist UI
+
+```typescript
+type PlanPhase =
+  | { type: 'planning'; status: 'running' | 'done' }
+  | { type: 'step'; step: PlanStep }
+  | { type: 'replan'; version: number; reason: string }
+  | { type: 'answer'; content: string };
+
+function PlanChecklist({ phases }: { phases: PlanPhase[] }) {
+  const steps = phases.filter((p): p is Extract<PlanPhase, { type: 'step' }> => p.type === 'step');
+
+  return (
+    <div className="plan-checklist">
+      <h4>📋 执行计划</h4>
+      {steps.map(({ step }) => (
+        <div key={step.id} className={`step step--${step.status}`}>
+          {step.status === 'done' && '✅'}
+          {step.status === 'running' && '⏳'}
+          {step.status === 'pending' && '⬜'}
+          {step.status === 'failed' && '❌'}
+          <span>{step.title}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+```
+
+### 工程要点（面试加分）
+
+| 要点 | 说明 |
+|------|------|
+| **Plan 粒度** | 太细 token 爆炸；太粗 Executor 失控。建议 3~8 步 |
+| **Human-in-the-loop** | 计划生成后暂停，用户可编辑/确认再执行 |
+| **步骤幂等** | 重试同一步不应重复副作用（写文件前先 check） |
+| **SSE 推送** | 按 `{ phase: 'plan' \| 'step' \| 'answer', ... }` 分事件类型 |
+| **与 ReAct 组合** | Executor 内部仍用 ReAct 完成单步——Plan-and-Execute 是外层编排 |
+
+AI 对话项目升级：用户说"帮我优化 Markdown 渲染性能"，Planner 输出 4 步计划，前端展示 Checklist + 逐步勾选，SSE 推送每步 Observation——比黑盒 ReAct 体验好一个量级。
+
+---
+
+## 【AI智能对话项目·面试深挖】虚拟滚动 + deepseek-r1 双通道流式渲染
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** 消息多了以后怎么优化？为什么上虚拟列表而不是分页？
+
+> **Q2：** `@tanstack/react-virtual` 的 `estimateSize: 180` 不准会怎样？流式输出时高度一直变怎么搞？
+
+> **Q3：** 虚拟列表只渲染可视区，那流式 Markdown 在 overscan 外的消息还会更新吗？
+
+> **Q4：** deepseek-r1 的推理链（reasoning）和正式回复是两个通道，你们怎么解析和展示？
+
+> **Q5（终极陷阱）：** 虚拟滚动 + 自动滚底 + 用户上滑看历史，三个需求怎么不打架？
+
+### ② 核心破题方案（结合 `MessageList.tsx` + `route.ts` 真实实现）
+
+**虚拟滚动配置（`@tanstack/react-virtual`）：**
+
+```typescript
+const rowVirtualizer = useVirtualizer({
+  count: messageList.length,
+  getScrollElement: () => containerRef.current,
+  estimateSize: () => 180,   // 初始估计高度
+  overscan: 6,               // 可视区外预渲染 6 条
+});
+
+// 动态测量真实高度
+<div
+  key={message.id}
+  ref={rowVirtualizer.measureElement}
+  style={{
+    position: 'absolute',
+    transform: `translateY(${virtualRow.start}px)`,
+  }}
+>
+  <MessageItem message={message} streamingId={streamingId} />
+</div>
+```
+
+**estimateSize 不准确的后果链：**
+
+| 现象 | 原因 | 解法 |
+|------|------|------|
+| 滚动条跳动 | 测量后总高度变化 | 增大 overscan；streaming 消息用更大 estimate |
+| 滚底不到位 | 末项高度被低估 | `scrollToIndex(last, { align: 'end' })` + rAF 二次滚 |
+| 快速滚动白屏 | overscan 太小 | overscan 6~10；骨架屏 placeholder |
+
+**流式更新与虚拟化的联动：**
+
+- **React State 层面**：`messageList` 全量在内存，streaming 的 `UPDATE_MESSAGE` 更新数组中对应项——**数据层全量，DOM 层虚拟**
+- **可见性**：overscan 外的 streaming 消息 state 仍更新，滚回来时能立刻看到最新 content——不会丢 token
+- **性能热点**：只有**可见 + overscan 内**的 MessageItem 会 re-render；历史消息应 `memo(Markdown)` 跳过
+
+**三态滚动仲裁（防打架）：**
+
+```typescript
+const [userScrolled, setUserScrolled] = useState(false);
+
+const handleScroll = () => {
+  const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+  if (distanceFromBottom > 100) setUserScrolled(true);   // 用户上滑 → 禁止自动滚底
+  if (distanceFromBottom < 50)  setUserScrolled(false);  // 用户回到底部 → 恢复跟随
+};
+
+useEffect(() => {
+  if (streamingId && !userScrolled) scrollToBottom();
+}, [streamingId, messageList, userScrolled]);
+```
+
+**deepseek-r1 双通道 NDJSON 流（`route.ts`）：**
+
+```typescript
+// 后端：reasoning 和 content 分字段推送
+for await (const chunk of completion) {
+  const delta = chunk.choices[0]?.delta;
+  const parts: { r?: string; c?: string }[] = [];
+  if (delta?.reasoning_content) parts.push({ r: delta.reasoning_content });
+  if (delta?.content) parts.push({ c: delta.content });
+  for (const p of parts) {
+    controller.enqueue(encoder.encode(`${JSON.stringify(p)}\n`)); // NDJSON
+  }
+}
+
+// Response Headers 标识格式
+headers: {
+  'Content-Type': 'application/x-ndjson; charset=utf-8',
+  'X-Chat-Stream-Format': 'ndjson-reasoning',
+}
+```
+
+**前端解析与 UI 展示：**
+
+```typescript
+// ChatInput.tsx — 按行 parse NDJSON
+let ndjsonBuffer = '';
+while (!done) {
+  ndjsonBuffer += decoder.decode(value, { stream: true });
+  const lines = ndjsonBuffer.split('\n');
+  ndjsonBuffer = lines.pop() ?? ''; // 末行可能不完整，留 buffer
+
+  for (const line of lines) {
+    const parsed = JSON.parse(line) as { r?: string; c?: string };
+    if (parsed.r) reasoningContent += parsed.r;
+    if (parsed.c) content += parsed.c;
+    dispatch({
+      type: ActionType.UPDATE_MESSAGE,
+      message: { ...responseMessage, content, reasoningContent },
+    });
+  }
+}
+```
+
+**MessageItem 推理块 UI：**
+
+```typescript
+const showReasoningBlock =
+  !isUser &&
+  (Boolean(message.reasoningContent?.trim()) ||
+    (streamingHere && currentModel === 'deepseek-r1'));
+
+// streaming 时自动展开 <details>，结束后折叠
+useEffect(() => {
+  if (streamingHere) setReasoningOpen(true);
+}, [streamingHere]);
+useEffect(() => {
+  if (prevStreaming && !streamingHere) setReasoningOpen(false);
+}, [streamingHere]);
+```
+
+**Plain text vs NDJSON 对比：**
+
+| 模型 | 流格式 | Content-Type | 解析复杂度 |
+|------|--------|--------------|------------|
+| gpt-4o-mini | 纯文本 delta | `text/plain` | `content += chunk` |
+| deepseek-r1 | NDJSON `{r,c}` | `application/x-ndjson` | 分行 + buffer + 双字段累加 |
+
+**生产级改进（面试加分）：**
+
+```typescript
+// 1. streaming 消息动态 estimateSize
+estimateSize: (index) => {
+  const msg = messageList[index];
+  if (msg.id === streamingId) return 400; // 流式中预估更高
+  return msg.content.length > 2000 ? 350 : 180;
+},
+
+// 2. 推理链默认折叠 + token 数提示，避免占满视口
+// 3. 格式探测：读 X-Chat-Stream-Format header 选解析器，而非写死 model 名
+// 4. measureElement 防抖：streaming 期间每 16ms 批量 measure 一次
+```
+
+### ③ 满分回答话术（可直接背诵）
+
+> "长对话性能我们用 **@tanstack/react-virtual** 做虚拟滚动——1000 条消息只 mount 可视区 + overscan 6 条 DOM，内存和 layout 开销恒定。
+>
+> 配置上 `estimateSize: 180` 作初值，`measureElement` 动态测量真实高度。流式输出时末条消息高度持续增长，`scrollToIndex(last, { align: 'end' })` 配合 `userScrolled` 标志：距离底部 >100px 认为用户在读历史，停止自动滚底；<50px 恢复跟随——解决虚拟滚动、自动滚底、用户上滑三者冲突。
+>
+> deepseek-r1 比较特殊：推理链和正式回复是**双通道**。后端把 OpenAI delta 的 `reasoning_content` 和 `content` 拆成 NDJSON 行 `{r:'...'}` / `{c:'...'}` 推送，Header 带 `X-Chat-Stream-Format: ndjson-reasoning`。前端按 `\n` 分行 parse，末行不完整留 buffer；`reasoningContent` 和 `content` 分别累加，MessageItem 用 `<details>` 展示推理块，streaming 时自动展开、结束后折叠。
+>
+> gpt 系列走 plain text 流，解析简单很多。两种格式靠 Response Header 区分，而不是前端写死 model 名——方便后续加新模型。
+>
+> 虚拟化 + 流式的关键认知：**state 全量更新、DOM 按需渲染**。overscan 外的 streaming 消息 state 仍在变，滚回来时内容完整，不会丢 token。"
+
+---
+
+## 【秋招必考手撕题】LeetCode 236 · 二叉树的最近公共祖先
+
+> 今日为 **LeetCode 中等难度日**（Day 10，偶数日）。经典二叉树 DFS + 分治，大厂面经高频，常与路径问题连环追问。
+
+### 题目
+
+给定二叉树的根节点 `root` 和两个节点 `p`、`q`，返回它们的**最近公共祖先（LCA）**——深度最大的、同时是 `p` 和 `q` 祖先的节点。
+
+```typescript
+//       3
+//      / \
+//     5   1
+//    / \ / \
+//   6  2 0  8
+//     / \
+//    7   4
+// p=5, q=1 → 3
+// p=5, q=4 → 5
+```
+
+### 思路分析
+
+**核心洞察：** 从根 DFS，若当前节点是 `p` 或 `q`，返回该节点；否则递归左右子树：
+
+- 左右都非空 → 当前节点就是 LCA（p 在左、q 在右，或反之）
+- 仅一侧非空 → LCA 在该侧子树中
+- 都为空 → 返回 null（p、q 都不在此子树）
+
+```mermaid
+flowchart TD
+    R["dfs(root)"] --> L["left = dfs(root.left)"]
+    R --> RI["right = dfs(root.right)"]
+    L --> C{"root === p 或 q?"}
+    C -->|是| RET1["return root"]
+    C -->|否| D{"left && right 都非空?"}
+    D -->|是| RET2["return root（LCA）"]
+    D -->|否| RET3["return left ?? right"]
+```
+
+### 完整实现
+
+```typescript
+class TreeNode {
+  val: number;
+  left: TreeNode | null;
+  right: TreeNode | null;
+  constructor(val?: number, left?: TreeNode | null, right?: TreeNode | null) {
+    this.val = val ?? 0;
+    this.left = left ?? null;
+    this.right = right ?? null;
+  }
+}
+
+function lowestCommonAncestor(
+  root: TreeNode | null,
+  p: TreeNode,
+  q: TreeNode,
+): TreeNode | null {
+  if (!root || root === p || root === q) {
+    return root;
+  }
+
+  const left = lowestCommonAncestor(root.left, p, q);
+  const right = lowestCommonAncestor(root.right, p, q);
+
+  if (left && right) {
+    return root; // p、q 分居左右子树
+  }
+
+  return left ?? right; // 返回非空的那侧（或 null）
+}
+```
+
+### 迭代版（面试加分：用 parent 指针 + 哈希集）
+
+```typescript
+function lowestCommonAncestorIterative(
+  root: TreeNode | null,
+  p: TreeNode,
+  q: TreeNode,
+): TreeNode | null {
+  if (!root) return null;
+
+  const parent = new Map<TreeNode, TreeNode | null>();
+  parent.set(root, null);
+  const stack: TreeNode[] = [root];
+
+  // 建 parent 映射，直到找到 p 和 q
+  while (!parent.has(p) || !parent.has(q)) {
+    const node = stack.pop()!;
+    if (node.left) {
+      parent.set(node.left, node);
+      stack.push(node.left);
+    }
+    if (node.right) {
+      parent.set(node.right, node);
+      stack.push(node.right);
+    }
+  }
+
+  // 从 p 向上走，记录祖先
+  const ancestors = new Set<TreeNode>();
+  let cur: TreeNode | null = p;
+  while (cur) {
+    ancestors.add(cur);
+    cur = parent.get(cur) ?? null;
+  }
+
+  // 从 q 向上走，第一个在 ancestors 里的就是 LCA
+  cur = q;
+  while (cur) {
+    if (ancestors.has(cur)) return cur;
+    cur = parent.get(cur) ?? null;
+  }
+
+  return null;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `p === q` | 第一个命中就返回自身 |
+| `p` 是 `q` 的祖先 | 命中 p 时直接 return，不再往下 |
+| 节点不存在于树中 | 题目保证存在，无需处理 |
+| 空树 | 返回 null |
+
+### 时空复杂度
+
+- **递归 DFS**：时间 O(n)，空间 O(h)（h = 树高，最坏 O(n) 退化为链）
+- **迭代 + HashSet**：时间 O(n)，空间 O(n)（parent Map + ancestors Set）
+
+### 变形题预告（面试连环追问）
+
+| 变形 | 关键变化 |
+|------|----------|
+| **1650. LCA III（带 parent 指针）** | 双指针对齐深度后同步上移 |
+| **235. BST 的 LCA** | 利用 BST 性质：p.val < root.val 走左，否则走右 |
+| **1244. 二叉树最大深度** | DFS 深度，LCA 是基础 |
+| **剑指 Offer 68-II** | 同 236 |
+
+### 与 AI 对话项目的关联
+
+DOM 树 / Fiber 树找 LCA 是 React Event System 的经典题——事件冒泡从 target 向上找共同祖先触发合成事件：
+
+```typescript
+// 简化：找两个 DOM 节点的最近公共祖先
+function domLCA(a: Node, b: Node): Node | null {
+  const ancestors = new Set<Node>();
+  let cur: Node | null = a;
+  while (cur) {
+    ancestors.add(cur);
+    cur = cur.parentNode;
+  }
+  cur = b;
+  while (cur) {
+    if (ancestors.has(cur)) return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+// Chat 消息树：thread 回复链找 fork 点（分支对话功能）
+function findConversationFork(
+  msgA: MessageNode,
+  msgB: MessageNode,
+  parentMap: Map<string, string>,
+): string | null {
+  const ancestors = new Set<string>();
+  let cur: string | undefined = msgA.id;
+  while (cur) {
+    ancestors.add(cur);
+    cur = parentMap.get(cur);
+  }
+  cur = msgB.id;
+  while (cur) {
+    if (ancestors.has(cur)) return cur;
+    cur = parentMap.get(cur);
+  }
+  return null;
+}
+```
+
+理解 LCA 的"分治 + 左右信息合并"模板，可迁移到 Fiber 树遍历、文件目录 diff、组织架构汇报链——**树形结构的万能 DFS 范式**。
+
+---
+
