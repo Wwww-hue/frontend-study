@@ -3742,3 +3742,657 @@ function findConversationFork(
 
 ---
 
+### 📅 2026-07-01（Day 11）
+
+---
+
+## 【前端核心八股】React 18 Automatic Batching 与 Transition 优先级
+
+### 核心简述
+
+React 18 之前，只有 **React 事件处理器** 内的多次 `setState` 会被批量合并为一次 re-render；在 `setTimeout`、`Promise.then`、原生事件监听里的更新会**各自触发一次 render**——流式 SSE 场景下每 16ms 一个 chunk 若走异步回调，极易造成 render 风暴。
+
+React 18 引入 **Automatic Batching（自动批处理）**：只要更新发生在 React 已知的更新上下文内（包括 `setTimeout`/`fetch`/`nativeEvent` 回调），默认合并到**同一次 commit**。
+
+**Legacy vs React 18 Batching：**
+
+```typescript
+// React 17：3 次 render（setTimeout 不 batch）
+setTimeout(() => {
+  setCount((c) => c + 1);
+  setFlag((f) => !f);
+  setItems((arr) => [...arr, token]); // SSE 每 chunk 一次 → 性能灾难
+}, 0);
+
+// React 18：1 次 render（Automatic Batching）
+setTimeout(() => {
+  setCount((c) => c + 1);
+  setFlag((f) => !f);
+  setItems((arr) => [...arr, token]); // 同 tick 内合并
+}, 0);
+
+// 显式退出 batch（罕见）：flushSync
+import { flushSync } from 'react-dom';
+flushSync(() => setCount((c) => c + 1)); // 立即 commit
+setFlag((f) => !f);                     // 另一次 commit
+```
+
+**Transition 优先级体系（Lane 模型简化版）：**
+
+| 更新类型 | API | 优先级 | 典型场景 |
+|----------|-----|--------|----------|
+| **Urgent（紧急）** | 普通 `setState` | SyncLane | 输入框打字、按钮点击 |
+| **Transition（过渡）** | `startTransition` / `useTransition` | TransitionLane | 切换 Tab、过滤长列表、切换对话 |
+| **Deferred（延迟）** | `useDeferredValue` | 同上 | 输入即时、列表渲染滞后 |
+
+```mermaid
+flowchart TB
+    IN["用户输入 query"] --> URG["Urgent: setInput(query)<br/>输入框 0ms 响应"]
+    IN --> TR["Transition: setFilterQuery(query)<br/>大列表过滤可中断"]
+    TR --> FIBER["Fiber 时间切片<br/>可被 Urgent 打断"]
+    FIBER --> COMMIT["低优 commit"]
+    URG --> COMMIT2["高优 commit 优先"]
+```
+
+**`useTransition` 与 `useDeferredValue` 选型：**
+
+```typescript
+// 场景 A：状态在自己组件里 → useTransition
+function ChatSidebar() {
+  const [query, setQuery] = useState('');
+  const [filtered, setFiltered] = useState<Chat[]>([]);
+  const [isPending, startTransition] = useTransition();
+
+  const onSearch = (q: string) => {
+    setQuery(q); // urgent：搜索框不卡
+    startTransition(() => {
+      setFiltered(chats.filter((c) => c.title.includes(q))); // 可中断
+    });
+  };
+
+  return (
+    <>
+      <input value={query} onChange={(e) => onSearch(e.target.value)} />
+      {isPending && <span className="opacity-50">筛选中…</span>}
+      <ChatList chats={filtered} />
+    </>
+  );
+}
+
+// 场景 B：值从 props 来、不能改 setState 源头 → useDeferredValue
+function MessageSearch({ query, messages }: { query: string; messages: Message[] }) {
+  const deferredQuery = useDeferredValue(query);
+  const isStale = query !== deferredQuery;
+
+  const hits = useMemo(
+    () => messages.filter((m) => m.content.includes(deferredQuery)),
+    [messages, deferredQuery],
+  );
+
+  return (
+    <ul style={{ opacity: isStale ? 0.6 : 1 }}>
+      {hits.map((m) => (
+        <li key={m.id}>{m.content}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+**与 AI 对话项目的关联：**
+
+- SSE 每 chunk 的 `dispatch(UPDATE_MESSAGE)` 若在**同一个 microtask/macrotask** 内多次调用，React 18 自动 batch——但若每 chunk 单独 `await` 且中间穿插 `requestAnimationFrame`，batch 边界被打断，需用 **ref 累加 + rAF 节流 dispatch** 或 `unstable_batchedUpdates`（Legacy 兜底）。
+- 切换历史对话（1000+ 条消息 mount）应用 `startTransition`，避免输入框卡顿。
+- `useDeferredValue(messageList)` 配合虚拟列表：滚动/输入 urgent，Markdown 重渲染 deferred。
+
+### 面试满分作答示例
+
+> **面试官：** React 18 的 Automatic Batching 是什么？和 Concurrent Mode 什么关系？
+
+**答：**
+
+Automatic Batching 是 React 18 的**默认行为**：所有 Root（`createRoot`）下，无论 `setState` 写在事件处理器、`setTimeout` 还是 `fetch.then` 里，React 都会把**同一 Event Loop tick** 内的更新合并成一次 reconcile + commit，减少无效 render。
+
+它和 Concurrent Mode 的关系：**Batching 解决"更新次数"问题；Concurrent 解决"更新可中断性"问题**。Batching 不依赖 Fiber 时间切片，但 Concurrent 特性（`startTransition`）依赖 Fiber 的 Lane 优先级模型——高优 urgent 更新可以打断低优 transition 的 render 阶段，已完成的 work 不会丢（保留 memoized state）。
+
+> **追问：** 流式输出每 50ms 来一个 token，怎么避免卡输入框？
+
+**答：**
+
+三层策略：
+
+1. **Batch 层**：token 先写 ref，`requestAnimationFrame` 或 `queueMicrotask` 合并后一次 `setState`/`dispatch`——保证每帧最多 1 次 render。
+2. **Priority 层**：输入框 `onChange` 走 urgent；消息列表更新包在 `startTransition` 里——用户打字可打断 Markdown 重渲染。
+3. **DOM 层**：虚拟列表 + `memo(Markdown)`，只有末条 streaming 消息 re-render；历史消息引用不变则跳过。
+
+```typescript
+const contentRef = useRef('');
+const rafRef = useRef<number | null>(null);
+
+function appendToken(token: string, dispatch: Dispatch) {
+  contentRef.current += token;
+  if (rafRef.current != null) return;
+  rafRef.current = requestAnimationFrame(() => {
+    rafRef.current = null;
+    startTransition(() => {
+      dispatch({ type: 'UPDATE_MESSAGE', content: contentRef.current });
+    });
+  });
+}
+```
+
+> **追问：** `useDeferredValue` 和 debounce 有什么区别？
+
+**答：**
+
+| 维度 | debounce | useDeferredValue |
+|------|----------|------------------|
+| 机制 | 定时器延迟触发 | React 优先级调度，有空闲才更新 |
+| 输入响应 | 延迟 N ms 才变 | 输入框**立即**变，下游**滞后** |
+| 可中断 | 否 | 是，新 urgent 更新可打断 |
+| 适用 | 搜索 API 请求 | 大列表/filter 等同组件内重计算 |
+
+AI 对话搜索历史消息：API 请求用 debounce（300ms）；同页 Markdown 高亮过滤用 `useDeferredValue`——不阻塞输入。
+
+---
+
+## 【Agent 与 AI 前沿】Reflection（反思）Agent：自我评估与迭代修正
+
+### 核心概念
+
+Tool Calling 负责**执行**，ReAct 负责**边想边做**——但复杂任务里 Agent 常出现**幻觉工具参数**、**逻辑跳跃**、**未验证就交付**。Reflection Agent 在行动后增加 **Observe → Critique → Revise** 闭环，让模型**审查自己的输出**并迭代，显著降低错误率。
+
+```mermaid
+flowchart LR
+    ACT["Act<br/>生成初稿 / 调工具"] --> OBS["Observe<br/>收集结果"]
+    OBS --> REF["Reflect<br/>自我批判"]
+    REF -->|未通过| REV["Revise<br/>修正方案"]
+    REV --> ACT
+    REF -->|通过| OUT["Final Answer"]
+```
+
+### 与 ReAct / Plan-and-Execute 的对比
+
+| 维度 | ReAct | Plan-and-Execute | Reflection |
+|------|-------|------------------|------------|
+| 核心循环 | Thought → Action → Observation | Plan → Execute → Replan | Generate → Critique → Refine |
+| 错误处理 | 下一步 Observation 隐式修正 | Replanner 改计划 | **显式 Critique 打分** |
+| Token 成本 | 中 | 高 | **高**（多一轮 LLM） |
+| 适合场景 | 探索型 3~5 步 | 长流程 10+ 步 | **代码生成 / 数学证明 / 安全敏感** |
+| 前端 UI | Thought 流 | Plan Checklist | **Critique 卡片 + Diff** |
+
+### TypeScript 实现：Generate–Reflect–Refine 循环
+
+```typescript
+interface ReflectionResult {
+  score: number;           // 1~10
+  passed: boolean;         // score >= threshold
+  issues: string[];        // 具体问题列表
+  suggestions: string[];   // 修正建议
+}
+
+interface ReflectionTurn {
+  attempt: number;
+  draft: string;
+  critique: ReflectionResult;
+}
+
+const REFLECTOR_PROMPT = `你是严格的审查员。评估助手回答，输出 JSON：
+{
+  "score": 8,
+  "passed": true,
+  "issues": ["未验证 SSE 断线场景"],
+  "suggestions": ["补充 AbortController 与 cursor 协议"]
+}
+规则：score < 7 则 passed=false；对代码/安全/事实类问题从严。`;
+
+async function reflectOnDraft(
+  userQuery: string,
+  draft: string,
+  threshold = 7,
+): Promise<ReflectionResult> {
+  const response = await llm.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [
+      { role: 'system', content: REFLECTOR_PROMPT },
+      {
+        role: 'user',
+        content: `用户问题：${userQuery}\n\n助手初稿：\n${draft}\n\n请审查。`,
+      },
+    ],
+    response_format: { type: 'json_object' },
+  });
+
+  const result = JSON.parse(response.choices[0]!.message.content!) as ReflectionResult;
+  result.passed = result.score >= threshold;
+  return result;
+}
+
+async function generateWithReflection(
+  userQuery: string,
+  maxRetries = 3,
+): Promise<{ answer: string; turns: ReflectionTurn[] }> {
+  const turns: ReflectionTurn[] = [];
+  let draft = await llm.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [{ role: 'user', content: userQuery }],
+  }).then((r) => r.choices[0]!.message.content ?? '');
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const critique = await reflectOnDraft(userQuery, draft);
+    turns.push({ attempt, draft, critique });
+
+    if (critique.passed) {
+      return { answer: draft, turns };
+    }
+
+    // Refine：把 critique 喂回 Generator
+    draft = await llm.chat.completions.create({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'user', content: userQuery },
+        { role: 'assistant', content: draft },
+        {
+          role: 'user',
+          content: `审查未通过（${critique.score}/10）。问题：${critique.issues.join('；')}\n建议：${critique.suggestions.join('；')}\n请修正。`,
+        },
+      ],
+    }).then((r) => r.choices[0]!.message.content ?? '');
+  }
+
+  return { answer: draft, turns }; // 达到 maxRetries，返回最后一版
+}
+```
+
+### 工具调用场景的 Reflection（Tool Output Validator）
+
+```typescript
+async function executeToolWithReflection(
+  toolName: string,
+  args: Record<string, unknown>,
+  execute: (name: string, args: Record<string, unknown>) => Promise<string>,
+): Promise<string> {
+  const raw = await execute(toolName, args);
+
+  const validation = await llm.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages: [{
+      role: 'user',
+      content: `工具 ${toolName} 返回：\n${raw}\n\n参数：${JSON.stringify(args)}\n\n返回是否有效、是否需重试？JSON: { "valid": bool, "reason": string }`,
+    }],
+    response_format: { type: 'json_object' },
+  });
+
+  const { valid, reason } = JSON.parse(validation.choices[0]!.message.content!);
+  if (valid) return raw;
+
+  // 无效则 Reflect 后重调
+  const fixedArgs = await llm.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages: [{
+      role: 'user',
+      content: `工具失败原因：${reason}\n原参数：${JSON.stringify(args)}\n请输出修正后的 JSON 参数。`,
+    }],
+    response_format: { type: 'json_object' },
+  }).then((r) => JSON.parse(r.choices[0]!.message.content!));
+
+  return execute(toolName, fixedArgs);
+}
+```
+
+### 前端 Reflection UI（SSE 分阶段推送）
+
+```typescript
+type ReflectionPhase =
+  | { type: 'draft'; content: string }
+  | { type: 'critique'; result: ReflectionResult }
+  | { type: 'revise'; attempt: number; content: string }
+  | { type: 'final'; content: string };
+
+function ReflectionTimeline({ phases }: { phases: ReflectionPhase[] }) {
+  return (
+    <div className="reflection-timeline">
+      {phases.map((p, i) => {
+        if (p.type === 'critique') {
+          return (
+            <div key={i} className="critique-card border-l-4 border-amber-500 pl-3">
+              <span>🔍 自我审查 · {p.result.score}/10</span>
+              <ul>{p.result.issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>
+            </div>
+          );
+        }
+        if (p.type === 'revise') {
+          return <div key={i}>🔄 第 {p.attempt} 次修正…</div>;
+        }
+        return null;
+      })}
+    </div>
+  );
+}
+```
+
+### 工程要点（面试加分）
+
+| 要点 | 说明 |
+|------|------|
+| **Reflector 用更强模型** | Generator 用 gpt-4o-mini，Reflector 用 gpt-4o——审查比生成需要更高推理 |
+| **避免无限循环** | `maxRetries` + score 连续两次不变则人工介入 |
+| **结构化 Critique** | JSON schema 强制输出 issues/suggestions，便于 UI 渲染 |
+| **与 RAG 组合** | Reflect 阶段可触发二次检索——"初稿缺引用 → 补检索 → 重写" |
+| **成本感知** | 简单 FAQ 跳过 Reflection；代码/医疗/法律强制开启 |
+
+AI 对话项目升级：用户开启「严谨模式」后，助手初稿不直接展示，先流式推送 Critique 卡片（"发现 2 处未验证"），修正版再作为 Final Answer——体验类似 GitHub Copilot 的 review suggestion。
+
+---
+
+## 【AI 智能对话项目·面试深挖】Context Token 裁剪与长对话窗口管理
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** 用户聊了 200 轮，发送时你怎么保证不超模型上下文窗口？
+
+> **Q2：** 你们 token 怎么估算的？为什么不用 tiktoken wasm？
+
+> **Q3：** 裁剪策略是砍头还是砍尾？system prompt 和最近几轮怎么保？
+
+> **Q4：** 裁剪后用户 UI 仍显示全量历史，会不会产生「我明明聊过但模型忘了」的感知落差？你怎么处理？
+
+> **Q5（终极陷阱）：** 只剩一条消息却仍然超长（比如用户贴了 10 万字 PDF），你怎么截断？
+
+### ② 核心破题方案（结合 `contextChatCrop.ts` + `route.ts` 真实实现）
+
+**裁剪入口（服务端 `route.ts`）：**
+
+```typescript
+const { messages: fitMessages, cropped, originalCount } =
+  cropChatMessagesForApi(reorderedMessages, model);
+
+if (cropped && process.env.NODE_ENV === 'development') {
+  console.info('[api/chat] 智能裁剪:', { model, originalCount, kept: fitMessages.length });
+}
+
+const completion = await openai.chat.completions.create({
+  model: model || 'gpt-4o-mini',
+  messages: fitMessages, // 裁剪后才是真正发给 LLM 的
+  stream: true,
+});
+```
+
+**关键设计：UI 全量、API 裁剪——双轨存储**
+
+| 层 | 数据 | 作用 |
+|----|------|------|
+| **前端 state / Prisma** | 全量 `messageList` | 用户可见完整历史 |
+| **API 请求体** | `cropChatMessagesForApi` 输出 | 适配模型 context limit |
+
+**Token 启发式估算（纯 JS，无 wasm）：**
+
+```typescript
+export function estimateTokens(text: string, model?: string): number {
+  if (!text) return 0;
+  const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
+  const words = (text.match(/[A-Za-z]+(?:'[A-Za-z]+)?/g) ?? []).length;
+  const numbers = (text.match(/\d+(?:[.,]\d+)?/g) ?? []).length;
+  // CJK ≈ 1 token；英文词 ≈ 1 token；其余符号 × 0.5
+  const coveredChars = /* ... */;
+  const others = Math.max(0, text.length - coveredChars);
+  void model; // 裁剪场景不追求计费级精度
+  return Math.max(1, Math.ceil(cjk + words + numbers + others * 0.5));
+}
+```
+
+**为什么不用 tiktoken wasm？** 浏览器端 wasm 加载失败率高（CSP、跨域、体积）；服务端裁剪用启发式足够——目标是**不爆窗**，不是精确计费。误差 ±10% 可接受，留 `reserveOutputTokens` 安全边际。
+
+**预算公式：**
+
+```typescript
+const limit = getModelContextLimit(model);       // gpt-4o-mini: 128k, deepseek-r1: 64k
+const reserve = reservedOutputTokens(model);     // 为模型回复预留 4096~8192
+const budget = Math.max(1024, limit - reserve);  // 可用于 history 的 token
+```
+
+**裁剪算法（从尾部向前贪心 + 单条二分截断）：**
+
+```mermaid
+flowchart TD
+    START["apiMessages[]"] --> SYS["1. system 消息优先保留<br/>超预算则截断 system 尾部"]
+    SYS --> TAIL["2. 从最后一条向前累加<br/>used + msgTokens <= budget 则 pick"]
+    TAIL --> SINGLE{"只剩 system 且<br/>末条仍超限?"}
+    SINGLE -->|是| TRUNC["3. truncateContentToMaxTokens<br/>保留尾部 + 省略提示"]
+    SINGLE -->|否| TRIM["4. 去掉开头 assistant<br/>保证 user 先于 assistant"]
+    TRUNC --> OUT["fitMessages + cropped: true"]
+    TRIM --> OUT
+```
+
+```typescript
+// 单条超长：二分保留 content 尾部（最近信息密度更高）
+function truncateContentToMaxTokens(content: string, maxTokens: number): string {
+  const notice = '…[上下文过长，已省略前文]…\n\n';
+  let lo = 0, hi = content.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const suffix = content.slice(content.length - mid);
+    if (estimateTokens(notice + suffix) <= maxTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  return notice + content.slice(content.length - lo);
+}
+```
+
+**角色合法性修正：**
+
+```typescript
+// OpenAI 要求 messages 以 user 开头（system 除外）
+while (picked.length > 1 && picked[1]!.role === 'assistant') {
+  picked.splice(1, 1);
+  cropped = true;
+}
+```
+
+**与附件裁剪联动（`attachmentContentFit.ts`）：**
+
+用户上传 PDF/DOCX 时，前端 `fitMultipleAttachmentsToBudget` 用同一套 `estimateTokens`，FIFO 分配 `ATTACHMENTS_MAX_TOTAL_TOKENS`——**附件和对话历史共用 token 经济学**，避免「正文没超窗但附件撑爆」。
+
+### ③ 满分回答话术（可直接背诵）
+
+> "长对话窗口我们用 **双轨模型**：前端和 Prisma 存全量历史，用户看到完整聊天记录；真正发给 LLM 的在服务端 `/api/chat` 里走 `cropChatMessagesForApi` 裁剪。
+>
+> Token 估算用纯 JS 启发式——CJK 按字符、英文按词、符号折半—— deliberately 不引 tiktoken wasm，避免浏览器 CSP 和加载失败，裁剪场景只需要 **不爆窗** 不需要计费级精度。预算 = 模型 context limit 减去为回复预留的 4k~8k output tokens。
+>
+> 算法从**最新消息向前贪心**累加，system prompt 优先保留；若单条消息就超预算，对 content 做**二分截断保留尾部**，并插入 `…[上下文过长，已省略前文]…` 提示。还会去掉开头的 orphan assistant，保证 API 消息格式合法。
+>
+> 产品层面我会加 **cropped 提示**：开发环境已有 log，生产可在 UI 轻提示「较早的消息未纳入本次上下文」——管理用户预期，避免「我明明说过为什么忘了」的投诉。附件走同一套 `estimateTokens`，FIFO 分配附件 token 预算，和对话历史统一口径。"
+
+---
+
+## 【秋招必考手撕题】LRU Cache（Map 实现 O(1)）
+
+> 今日为 **前端核心 API 实现日**（Day 11，奇数日）。LeetCode 146 大厂面经超高频，常作为 HashMap + 双向链表/design 题入口，也可迁移到 Chat 历史缓存、图片内存池。
+
+### 题目
+
+设计 LRU（Least Recently Used）缓存：支持 `get(key)` 和 `put(key, value)`，均为 O(1)；容量满时淘汰最久未使用的项。
+
+```typescript
+interface LRUCache {
+  get(key: number): number;
+  put(key: number, value: number): void;
+}
+// 输入：["LRUCache","put","put","get","put","get","get","put","get","get","get"]
+//       [2],    [1,1], [2,2], [1],   [3,3], [2],   [4],   [4,4], [1],   [3],   [4]
+// 输出：       null,  null,  1,     null,  -1,    3,     null,  -1,    3,     4
+```
+
+### 思路分析
+
+**Map 的插入顺序 = 访问顺序**（ES2015+ 规范保证）：`get` 时 delete 再 set 把 key 移到末尾（最近使用）；`put` 超容量时删除 `map.keys().next().value`（最久未使用）。
+
+```mermaid
+flowchart LR
+    GET["get(key)"] --> HIT{"存在?"}
+    HIT -->|是| MOVE["delete + set<br/>移到 Map 尾部"]
+    HIT -->|否| RET["return -1"]
+    PUT["put(key,val)"] --> FULL{"size >= capacity?"}
+    FULL -->|是| EVICT["delete 首个 key"]
+    FULL -->|否| ADD["set key"]
+    EVICT --> ADD
+```
+
+### 完整实现（TypeScript 泛型版）
+
+```typescript
+class LRUCache<K, V> {
+  private capacity: number;
+  private cache = new Map<K, V>();
+
+  constructor(capacity: number) {
+    if (capacity <= 0) throw new RangeError('capacity must be positive');
+    this.capacity = capacity;
+  }
+
+  get(key: K): V | undefined {
+    if (!this.cache.has(key)) return undefined;
+
+    const value = this.cache.get(key)!;
+    // 刷新访问顺序：删后重插到末尾
+    this.cache.delete(key);
+    this.cache.set(key, value);
+    return value;
+  }
+
+  put(key: K, value: V): void {
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    } else if (this.cache.size >= this.capacity) {
+      const oldest = this.cache.keys().next().value as K;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(key, value);
+  }
+
+  get size(): number {
+    return this.cache.size;
+  }
+}
+
+// LeetCode 146 整数版（get 不存在返回 -1）
+class LRUCache146 {
+  private inner: LRUCache<number, number>;
+
+  constructor(capacity: number) {
+    this.inner = new LRUCache(capacity);
+  }
+
+  get(key: number): number {
+    return this.inner.get(key) ?? -1;
+  }
+
+  put(key: number, value: number): void {
+    this.inner.put(key, value);
+  }
+}
+```
+
+### 双向链表 + HashMap 版（面试追问标准答案）
+
+Map  trick 简洁但部分面试官要求「手写链表」。经典 O(1) 结构：
+
+```typescript
+class ListNode<K, V> {
+  constructor(
+    public key: K,
+    public value: V,
+    public prev: ListNode<K, V> | null = null,
+    public next: ListNode<K, V> | null = null,
+  ) {}
+}
+
+class LRUCacheLinked<K, V> {
+  private capacity: number;
+  private map = new Map<K, ListNode<K, V>>();
+  private head = new ListNode<K, V>(null as unknown as K, null as unknown as V); // dummy
+  private tail = new ListNode<K, V>(null as unknown as K, null as unknown as V);
+
+  constructor(capacity: number) {
+    this.capacity = capacity;
+    this.head.next = this.tail;
+    this.tail.prev = this.head;
+  }
+
+  private remove(node: ListNode<K, V>): void {
+    node.prev!.next = node.next;
+    node.next!.prev = node.prev;
+  }
+
+  private appendToTail(node: ListNode<K, V>): void {
+    node.prev = this.tail.prev;
+    node.next = this.tail;
+    this.tail.prev!.next = node;
+    this.tail.prev = node;
+  }
+
+  get(key: K): V | undefined {
+    const node = this.map.get(key);
+    if (!node) return undefined;
+    this.remove(node);
+    this.appendToTail(node);
+    return node.value;
+  }
+
+  put(key: K, value: V): void {
+    if (this.map.has(key)) {
+      const node = this.map.get(key)!;
+      node.value = value;
+      this.remove(node);
+      this.appendToTail(node);
+      return;
+    }
+    if (this.map.size >= this.capacity) {
+      const lru = this.head.next!;
+      this.remove(lru);
+      this.map.delete(lru.key);
+    }
+    const node = new ListNode(key, value);
+    this.appendToTail(node);
+    this.map.set(key, node);
+  }
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `capacity = 0` | 抛错或定义 put 永远 no-op（LeetCode 保证 capacity ≥ 1） |
+| `put` 已存在 key | 更新 value **并** 刷新为 MRU，不增加 size |
+| `get` 不存在 | 返回 `-1` / `undefined`，不修改顺序 |
+| 并发访问 | 浏览器单线程无竞态；Node 多 worker 需加锁 |
+
+### 时空复杂度
+
+- **Map 版**：get/put 均 O(1) 均摊，空间 O(capacity)
+- **链表 + HashMap 版**：同上，常数因子略大但面试认可度高
+
+### 与 AI 对话项目的关联
+
+```typescript
+// Chat Markdown 渲染结果缓存：同一 content hash 不重复 parse
+const markdownLRU = new LRUCache<string, React.ReactNode>(50);
+
+function CachedMarkdown({ content }: { content: string }) {
+  const hash = useMemo(() => simpleHash(content), [content]);
+  const cached = markdownLRU.get(hash);
+  if (cached) return <>{cached}</>;
+  const node = <Markdown>{content}</Markdown>;
+  markdownLRU.put(hash, node);
+  return node;
+}
+
+// 会话列表：最近打开的 20 个 chat 详情放内存，其余懒加载
+const chatDetailLRU = new LRUCache<string, Message[]>(20);
+```
+
+LRU 是 **「有限资源 + 局部性访问」** 的通用解法——浏览器 HTTP cache、Redis、V8 编译缓存、React Query `gcTime` 本质都是 LRU 变体。面试说出 **Map 保序 trick** 和 **链表版** 两套，再挂钩 Chat 场景，直接拉满。
+
+---
+
