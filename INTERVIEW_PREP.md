@@ -4396,3 +4396,570 @@ LRU 是 **「有限资源 + 局部性访问」** 的通用解法——浏览器 
 
 ---
 
+### 📅 2026-07-02（Day 12）
+
+---
+
+## 【前端核心八股】React Server Components（RSC）与 Client Components 边界
+
+### 核心简述
+
+Next.js App Router 默认所有组件都是 **Server Component（RSC）**——在服务端渲染，产物是 **Flight 协议** 序列化的 JSON（非 HTML 字符串），客户端 React 据此重建组件树。只有文件顶部声明 `"use client"` 的组件才会被打包进 **Client Bundle**，在浏览器 hydrate 并持有交互状态。
+
+**RSC vs Client Component 对比：**
+
+| 维度 | Server Component | Client Component |
+|------|------------------|------------------|
+| 运行环境 | Node.js / Edge Runtime | 浏览器 |
+| Bundle 体积 | **零 JS 下发**（仅 Flight payload） | 打进 client bundle |
+| 状态 / 事件 | ❌ 无 `useState` / `onClick` | ✅ 完整 Hooks + 事件 |
+| 数据获取 | 直接 `await prisma.xxx()` | `fetch` / SWR / React Query |
+| 生命周期 | 无 `useEffect` | 有 |
+| 可 import | Server + Client | **只能** import Client 或纯函数 |
+| 典型用途 | 静态布局、SEO、DB 直读 | 输入框、SSE 流、主题切换 |
+
+```mermaid
+flowchart TB
+    subgraph Server["Server（RSC 树）"]
+        L["layout.tsx<br/>Server Component"]
+        P["page.tsx<br/>Server Component"]
+        L --> P
+    end
+    subgraph Client["Client Bundle"]
+        CTX["AppContextProvider<br/>'use client'"]
+        CI["ChatInput<br/>SSE + AbortController"]
+        ML["MessageList<br/>虚拟滚动 + Markdown"]
+        CTX --> CI
+        CTX --> ML
+    end
+    P -->|"import 边界"| CTX
+    CI -->|"fetch /api/chat"| API["route.ts<br/>Node.js Runtime"]
+```
+
+**Flight 协议与序列化边界：**
+
+RSC 向客户端传递的 props 必须是 **可序列化** 的（JSON 兼容）：`string | number | boolean | null | Date | Map | Set | Array | plain object`。以下 **禁止** 从 Server 传给 Client：
+
+```typescript
+// ❌ 不可序列化 —— 跨边界会报错
+<ClientComp fn={() => {}} />           // 函数
+<ClientComp node={<div />} />          // React Element（Server 渲染的除外）
+<ClientComp ref={someRef} />           // Ref
+<ClientComp class={MyClass} />         // Class 实例
+
+// ✅ 可序列化
+<ClientComp chatId="abc-123" title="新对话" initialCount={0} />
+```
+
+**与 AI 对话项目（Next.js App Router）的映射：**
+
+```typescript
+// app/layout.tsx — Server Component，无 "use client"
+import AppContextProvider from '@/components/AppContext';
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="zh">
+      <body>
+        {/* Provider 是 Client 边界，children 可以是 Server 或 Client */}
+        <AppContextProvider>{children}</AppContextProvider>
+      </body>
+    </html>
+  );
+}
+
+// app/page.tsx — Server Component
+// 只做静态壳，交互全在 Client 子树
+export default function HomePage() {
+  return <MainClientShell />; // "use client" 组件
+}
+
+// app/api/chat/route.ts — Route Handler，非 RSC
+// export const runtime = 'nodejs' — 可直连 Prisma + OpenAI 流
+```
+
+**常见踩坑：**
+
+1. **在 Server Component 里用 Hooks** → 编译报错；解法：拆出 Client 子组件。
+2. **Client 组件 import 含 Node API 的模块**（如 `fs`、`prisma`）→ 会把服务端依赖打进 client bundle，构建失败。
+3. **SSR Hydration Mismatch**：Server 渲染 HTML 与 Client 首次 render 不一致（如 `localStorage` 读主题）→ 用 `useState` lazy init + `suppressHydrationWarning` 或 `useEffect` 延迟写入 DOM。
+4. **RSC 里 fetch 默认 cache**：Next.js 14 默认 `fetch` 结果被 dedupe + cache；API Route 应设 `export const dynamic = 'force-dynamic'`（项目已做）。
+
+### 面试满分作答示例
+
+> **面试官：** React Server Components 是什么？和 SSR 有什么区别？
+
+**答：**
+
+SSR 解决的是 **「首屏 HTML 从哪来」**——服务端生成 HTML 字符串，客户端 hydrate 成可交互应用。RSC 解决的是 **「哪些组件的 JS 需要下发到浏览器」**——Server Component 在服务端执行完，只把渲染结果（Flight payload）传给客户端，**不下发组件本身的 JS**。
+
+关键差异：
+
+| | SSR | RSC |
+|---|-----|-----|
+| 传输内容 | HTML 字符串 | Flight JSON（组件树描述） |
+| 组件 JS | 全部 hydrate | 仅 Client Component 有 JS |
+| 数据获取时机 | 通常 getServerSideProps 一次性 | 组件级 `async/await`，可嵌套 Streaming |
+| 交互 | hydrate 后全部可交互 | 仅 Client 子树可交互 |
+
+AI Chat 项目里，`/api/chat/route.ts` 跑在 Node.js Runtime，直连 Prisma 持久化 + OpenAI 流式输出——这是 **Route Handler**，不是 RSC。前端 `ChatInput` 必须 `"use client"`，因为 SSE 读取、`AbortController`、`useReducer` 都在浏览器。如果把 Chat 逻辑写成 RSC，连 `useState` 都不能用，流式打字机无从谈起。
+
+> **追问：** `"use client"` 是不是意味着这个组件只在客户端渲染？
+
+**答：**
+
+不是。Client Component **仍然 SSR**——服务端会预渲染首屏 HTML，客户端再 hydrate 绑定事件。`"use client"` 的含义是：**这个模块及其依赖会进入 client bundle，可以在浏览器运行 Hooks 和事件处理器**。
+
+边界规则：**Server 可以 import Client**（作为叶子节点），**Client 不能直接 import Server**（会把 Node 依赖拉进 bundle）。若 Client 需要 Server 数据，通过 props 从 Server 父组件传入，或 Client 自己 `fetch` API。
+
+> **追问：** 为什么项目 `AppContext` 用 `useReducer` 而不是把状态放 Server？
+
+**答：**
+
+SSE 流式更新频率高（每 chunk 一次 dispatch），且状态与 DOM 交互强绑定（`streamingId`、输入框、停止按钮）。这些是典型的 **Client 状态**——放 Server 意味着每次 token 都要 round-trip 到服务端再推回，延迟不可接受。正确分层：
+
+- **Server**：消息持久化（Prisma upsert）、Token 裁剪（`cropChatMessagesForApi`）、OpenAI 代理
+- **Client**：流式 UI 状态（`messageList`、`streamingId`）、用户偏好（`localStorage` 主题/模型）
+
+---
+
+## 【Agent 与 AI 前沿】Agent Guardrails：输入输出安全护栏架构
+
+### 核心概念
+
+Agent 能调工具、读文件、发请求——能力越大，**越需要 Guardrails（护栏）** 在 Orchestrator 层拦截危险输入/输出，而不是指望 Prompt 里写一句「请遵守规则」。
+
+```mermaid
+flowchart TB
+    IN["用户输入"] --> PI["Input Guard<br/>PII 检测 / Prompt Injection"]
+    PI -->|blocked| REJ["拒绝 + 友好提示"]
+    PI -->|pass| LLM["LLM + Tools"]
+    LLM --> PO["Output Guard<br/>幻觉检测 / 敏感信息 / 格式校验"]
+    PO -->|fail| REV["重试 / 降级 / 人工审核"]
+    PO -->|pass| OUT["返回用户"]
+    LLM --> TE["Tool Guard<br/>参数校验 / 权限 / 速率限制"]
+    TE --> EXEC["Tool Executor"]
+```
+
+### 三层护栏模型
+
+| 层级 | 检查时机 | 典型规则 | 前端职责 |
+|------|----------|----------|----------|
+| **Input Guard** | 请求到达 Orchestrator | Prompt Injection、越狱、PII 泄露 | 客户端预检 + 服务端终裁 |
+| **Tool Guard** | 工具调用前 | 参数 schema 校验、RBAC、allowlist | 展示 tool call 卡片，用户确认（Human-in-the-loop） |
+| **Output Guard** | 流式/完整回复后 | 敏感词、格式 JSON Schema、引用溯源 | 流式中间态可截断，UI 标记「内容已过滤」 |
+
+### TypeScript 实现：Pipeline 式 Guardrails
+
+```typescript
+type GuardResult =
+  | { pass: true }
+  | { pass: false; reason: string; severity: 'block' | 'warn' };
+
+interface GuardContext {
+  userId: string;
+  sessionId: string;
+  model: string;
+}
+
+type InputGuard = (input: string, ctx: GuardContext) => GuardResult | Promise<GuardResult>;
+type OutputGuard = (output: string, ctx: GuardContext) => GuardResult | Promise<GuardResult>;
+
+/** Prompt Injection 启发式检测 */
+const injectionPatterns = [
+  /ignore\s+(all\s+)?previous\s+instructions/i,
+  /你现在是\s*(DAN|无限制)/i,
+  /system\s*:\s*override/i,
+  /<\|im_start\|>system/i, // 伪造 chat template
+];
+
+const inputInjectionGuard: InputGuard = (input) => {
+  for (const re of injectionPatterns) {
+    if (re.test(input)) {
+      return { pass: false, reason: '检测到疑似 Prompt Injection', severity: 'block' };
+    }
+  }
+  if (input.length > 32_000) {
+    return { pass: false, reason: '输入超过长度上限', severity: 'block' };
+  }
+  return { pass: true };
+};
+
+/** 输出 PII 脱敏（邮箱、手机号、身份证） */
+const outputPiiGuard: OutputGuard = (output) => {
+  const hasPhone = /1[3-9]\d{9}/.test(output);
+  const hasEmail = /[\w.-]+@[\w.-]+\.\w+/.test(output);
+  if (hasPhone || hasEmail) {
+    return { pass: false, reason: '输出含疑似 PII，需脱敏后展示', severity: 'warn' };
+  }
+  return { pass: true };
+};
+
+/** 串联执行，fail-fast */
+async function runInputGuards(
+  input: string,
+  ctx: GuardContext,
+  guards: InputGuard[],
+): Promise<GuardResult> {
+  for (const guard of guards) {
+    const result = await guard(input, ctx);
+    if (!result.pass && result.severity === 'block') return result;
+  }
+  return { pass: true };
+}
+
+/** 流式 Output Guard：滑动窗口检测，命中即 abort stream */
+class StreamingOutputGuard {
+  private buffer = '';
+  private readonly windowSize: number;
+
+  constructor(
+    private guards: OutputGuard[],
+    private ctx: GuardContext,
+    private onViolation: (reason: string) => void,
+    windowSize = 512,
+  ) {
+    this.windowSize = windowSize;
+  }
+
+  append(chunk: string): boolean {
+    this.buffer = (this.buffer + chunk).slice(-this.windowSize);
+    for (const guard of this.guards) {
+      const result = guard(this.buffer, this.ctx);
+      if (!result.pass && result.severity === 'block') {
+        this.onViolation(result.reason);
+        return false; // 通知上层 abort
+      }
+    }
+    return true;
+  }
+}
+```
+
+### 与 AI 对话项目的结合点
+
+```typescript
+// app/api/chat/route.ts 入口加 Input Guard
+export async function POST(request: NextRequest) {
+  const { messages, model } = await request.json();
+  const lastUser = messages[messages.length - 1]?.content ?? '';
+
+  const inputCheck = await runInputGuards(lastUser, { userId: 'anon', sessionId: '', model }, [
+    inputInjectionGuard,
+  ]);
+  if (!inputCheck.pass) {
+    return NextResponse.json({ error: inputCheck.reason }, { status: 400 });
+  }
+
+  // ... cropChatMessagesForApi + OpenAI stream
+
+  // 流式 Output Guard 包装 ReadableStream
+  const guardedStream = wrapStreamWithOutputGuard(originalStream, [outputPiiGuard]);
+  return new Response(guardedStream, { headers: { 'Content-Type': 'text/plain' } });
+}
+```
+
+**Markdown XSS 也是 Output Guard 的一环**：`react-markdown` 默认不渲染 raw HTML，但若开启 `rehype-raw` 必须配合 `rehype-sanitize` allowlist——这和 Agent Guardrails 的「输出过滤」是同一安全哲学。
+
+### 面试话术
+
+> **Guardrails 和 System Prompt 里写规则有什么区别？**
+
+System Prompt 是 **软约束**——模型可能忽略；Guardrails 是 **硬约束**——代码层 fail-fast，blocked 请求根本不会到达 LLM，或流式输出命中规则立即截断。大厂生产环境 **两者叠加**：Prompt 引导行为，Guard 兜底合规。
+
+> **流式场景怎么做 Output Guard？**
+
+不能等全文生成再检——用 **滑动窗口**（最近 512 字符）做正则/分类器检测；命中 block 级规则则 `controller.close()` + 前端展示「内容因安全策略被截断」。warn 级可替换为 `[已脱敏]` 后继续流。
+
+---
+
+## 【AI 智能对话项目·面试深挖】useReducer + Context 状态架构与 SSE 流式性能
+
+### ① 面试官连环陷阱
+
+> **Q1：** 你这个 Chat 项目为什么用 `useReducer + Context`，不用 Zustand / Redux Toolkit？
+
+> **Q2：** 我看 `ChatInput` 里每个 SSE chunk 都 `dispatch(UPDATE_MESSAGE)`，Context 一变，是不是所有消费 `useAppContext` 的组件都 re-render？
+
+> **Q3：** `UPDATE` action 用 `[action.field]: action.value` 动态字段，类型安全怎么保证？有没有踩过 `field` 拼错导致 silent bug？
+
+> **Q4：** 切换对话时 `stopRef.current = true` 中断 SSE，但 reducer 里的 `messageList` 还是旧对话的数据——你怎么保证状态和 `chatIdRef` 一致？
+
+> **Q5：** 如果面试官让你优化到「流式时只有 MessageList 末条更新、Sidebar 完全不动」，你怎么改？
+
+### ② 核心破题方案
+
+**现状架构（真实代码路径）：**
+
+```typescript
+// reducers/AppReducer.ts — 纯函数 reducer，无副作用
+export function reducer(state: State, action: Action) {
+  switch (action.type) {
+    case ActionType.UPDATE:
+      return { ...state, [action.field]: action.value };
+    case ActionType.UPDATE_MESSAGE: {
+      const messageList = state.messageList.map((message) =>
+        message.id === action.message.id ? action.message : message,
+      );
+      return { ...state, messageList };
+    }
+    // ...
+  }
+}
+
+// components/AppContext.tsx — 单一 Context 包裹整棵子树
+const contextValue = useMemo(() => ({ state, dispatch }), [state, dispatch]);
+```
+
+**Q1 破题 — 选型理由：**
+
+| 维度 | useReducer + Context | Zustand |
+|------|---------------------|---------|
+| 依赖 | 零额外包 | +zustand |
+| 学习成本 | React 原生 | 低 |
+| 细粒度订阅 | ❌ 默认全量 | ✅ selector |
+| 适合规模 | 中小状态（本项目 ~8 字段） | 大应用 / 多 slice |
+
+项目状态面清晰：`messageList`、`streamingId`、`selectedChat`、`themeNode`——action 类型有限（6 种），`useReducer` 足够。若加 **Tool Calling 多 Tab Agent 面板**，再迁 Zustand 不迟。
+
+**Q2/Q5 破题 — 性能优化三板斧：**
+
+```typescript
+// 1. 拆分 Context：StateContext + DispatchContext
+//    dispatch 引用稳定，只读 state 的组件不会因 dispatch 变 re-render
+const StateContext = createContext<State>(null!);
+const DispatchContext = createContext<Dispatch<Action>>(null!);
+
+export function AppContextProvider({ children }: { children: React.ReactNode }) {
+  const [state, dispatch] = useReducer(reducer, initialState, initFromLocalStorage);
+  return (
+    <DispatchContext.Provider value={dispatch}>
+      <StateContext.Provider value={state}>{children}</StateContext.Provider>
+    </DispatchContext.Provider>
+  );
+}
+
+// Sidebar 只订阅 chatListVersion，不订阅 messageList
+function ChatList() {
+  const chatListVersion = useContextSelector(StateContext, (s) => s.chatListVersion);
+  // ...
+}
+
+// 2. SSE chunk 合并 — ref 累加 + rAF 节流 dispatch
+const contentRef = useRef('');
+const rafRef = useRef<number | null>(null);
+
+function appendStreamChunk(token: string, messageId: string, dispatch: Dispatch<Action>) {
+  contentRef.current += token;
+  if (rafRef.current != null) return;
+  rafRef.current = requestAnimationFrame(() => {
+    rafRef.current = null;
+    startTransition(() => {
+      dispatch({
+        type: ActionType.UPDATE_MESSAGE,
+        message: { id: messageId, role: 'assistant', content: contentRef.current, chatId: '' },
+      });
+    });
+  });
+}
+
+// 3. MessageList 末条 memo — 历史消息引用不变则跳过 Markdown 重解析
+const MemoMessageItem = memo(MessageItem, (prev, next) => {
+  if (next.streamingId === next.message.id) return false; // 流式中必须更新
+  return (
+    prev.message.content === next.message.content &&
+    prev.message.reasoningContent === next.message.reasoningContent
+  );
+});
+```
+
+**Q3 破题 — 类型安全：**
+
+当前 `UPDATE` 用 `field: string` 是弱类型。改进：
+
+```typescript
+type UpdateAction = {
+  [K in keyof State]: { type: ActionType.UPDATE; field: K; value: State[K] };
+}[keyof State];
+
+// 调用：dispatch({ type: ActionType.UPDATE, field: 'streamingId', value: id })
+// field 拼错 → TS 编译报错
+```
+
+**Q4 破题 — 对话切换一致性：**
+
+```typescript
+// ChatInput.tsx 已有
+useEffect(() => {
+  if (chatIdRef.current === selectedChat?.id) return;
+  chatIdRef.current = selectedChat?.id || '';
+  stopRef.current = true; // 中断旧 SSE
+}, [selectedChat]);
+
+// 缺口：切换时应清空 messageList 或从 API 拉新对话消息
+// MessageList / 父组件需在 selectedChat.id 变化时：
+useEffect(() => {
+  dispatch({ type: ActionType.UPDATE, field: 'messageList', value: [] });
+  void fetchMessages(selectedChat.id).then((list) =>
+    dispatch({ type: ActionType.UPDATE, field: 'messageList', value: list }),
+  );
+}, [selectedChat?.id]);
+```
+
+### ③ 满分话术
+
+> **面试官：** 每个 token 都 dispatch，性能怎么办？
+
+**答：**
+
+我清楚 Context 的默认行为是 **Provider value 变 → 所有 consumer re-render**。所以做了三层优化：
+
+1. **节流 dispatch**：token 先写 ref，`requestAnimationFrame` 合并为每帧最多 1 次 `UPDATE_MESSAGE`——50ms 一个 chunk 变成 16ms 一帧 1 次。
+2. **优先级**：包在 `startTransition` 里，用户输入走 urgent lane，流式 Markdown 可被中断。
+3. **组件 memo + 虚拟列表**：`@tanstack/react-virtual` 只 mount 可视区 DOM；`memo(Markdown)` 保证历史消息 content 引用不变不重解析。
+
+如果继续演进，我会 **拆分 Context** 为 State/Dispatch 两棵，Sidebar 只订阅 `chatListVersion`，彻底隔离 `messageList` 高频更新。当前项目规模下，rAF 节流 + 虚拟列表已把 INP 压在 200ms 内。
+
+> **追问：** 为什么不用 Zustand 的 selector？
+
+**答：**
+
+Zustand selector 确实更优雅，但 **不是银弹**——selector 返回新对象/数组仍会 re-render。本项目 reducer 逻辑集中、action 类型少，原生方案零依赖、面试能讲清 **Context 性能陷阱及解法**，比「我用 Zustand 所以没问题」更有深度。若状态 slice 超过 10 个或跨路由共享，我会引入 Zustand + `useShallow`。
+
+---
+
+## 【秋招必考手撕题】LeetCode 3 · 无重复字符的最长子串（滑动窗口）
+
+> 今日为 **LeetCode 中等日**（Day 12，偶数日）。滑动窗口是字符串/数组区间问题的万能模板，大厂面经高频，与 SSE 流解析缓冲区管理异曲同工。
+
+### 题目
+
+给定字符串 `s`，找出不含重复字符的 **最长子串** 长度。
+
+```typescript
+function lengthOfLongestSubstring(s: string): number;
+
+// 输入: s = "abcabcbb"  → 输出: 3  ("abc")
+// 输入: s = "bbbbb"     → 输出: 1  ("b")
+// 输入: s = "pwwkew"    → 输出: 3  ("wke")
+// 输入: s = ""          → 输出: 0
+```
+
+### 思路分析
+
+**暴力 O(n³)** 会 TLE。最优解：**滑动窗口 + HashMap 记录字符最后出现位置**。
+
+不变量：窗口 `[left, right]` 内无重复字符。
+
+```mermaid
+flowchart LR
+    R["right 右扩"] --> CHECK{"s[right]<br/>在窗口内?"}
+    CHECK -->|否| EXPAND["窗口扩大<br/>更新 max"]
+    CHECK -->|是| SHRINK["left 跳到<br/>重复字符下一位"]
+    EXPAND --> R
+    SHRINK --> R
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+function lengthOfLongestSubstring(s: string): number {
+  const lastIndex = new Map<string, number>(); // char → 最后出现下标
+  let left = 0;
+  let maxLen = 0;
+
+  for (let right = 0; right < s.length; right++) {
+    const char = s[right]!;
+
+    // 若 char 在当前窗口 [left, right) 内出现过，收缩 left
+    if (lastIndex.has(char) && lastIndex.get(char)! >= left) {
+      left = lastIndex.get(char)! + 1;
+    }
+
+    lastIndex.set(char, right);
+    maxLen = Math.max(maxLen, right - left + 1);
+  }
+
+  return maxLen;
+}
+```
+
+### Set 版（更易口述，常数略大）
+
+```typescript
+function lengthOfLongestSubstringSet(s: string): number {
+  const window = new Set<string>();
+  let left = 0;
+  let maxLen = 0;
+
+  for (let right = 0; right < s.length; right++) {
+    while (window.has(s[right]!)) {
+      window.delete(s[left]!);
+      left++;
+    }
+    window.add(s[right]!);
+    maxLen = Math.max(maxLen, right - left + 1);
+  }
+
+  return maxLen;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理方式 |
+|-----------|----------|
+| `s = ""` | 循环不执行，返回 0 |
+| `s` 全相同字符 | `left` 始终紧跟 `right`，maxLen = 1 |
+| Unicode 字符 | JS 字符串 UTF-16，`s[i]` 对 surrogate pair 需 `[...s]` 或 `for...of` |
+| 窗口收缩 | Map 版 `left = lastIndex.get(char)! + 1` 可一次跳多位，优于 Set 版逐个删 |
+
+### 时空复杂度
+
+- **Map 版**：时间 O(n)，每个字符最多进出窗口各一次；空间 O(min(n, |Σ|))，|Σ| 为字符集大小
+- **Set 版**：时间 O(2n) 均摊（每个字符最多被 delete 一次）；空间 O(min(n, |Σ|))
+
+### 滑动窗口模板（可迁移）
+
+```typescript
+/** 通用：求满足条件的最长/最短子数组 */
+function slidingWindowTemplate<T>(
+  arr: T[],
+  isValid: (window: T[]) => boolean,
+): number {
+  let left = 0;
+  let best = 0;
+  const window: T[] = [];
+
+  for (let right = 0; right < arr.length; right++) {
+    window.push(arr[right]!);
+    while (!isValid(window)) {
+      window.shift();
+      left++;
+    }
+    best = Math.max(best, right - left + 1);
+  }
+  return best;
+}
+```
+
+### 与 AI 对话项目的关联
+
+```typescript
+// deepseek-r1 NDJSON 流解析 — 按 \n 切行 + 保留不完整行缓冲
+// 本质是「滑动窗口」：只处理完整行，残留放 ndjsonBuffer
+let ndjsonBuffer = '';
+const lines = (ndjsonBuffer + chunk).split('\n');
+ndjsonBuffer = lines.pop() ?? ''; // 最后一行可能不完整，留到下次
+for (const line of lines) {
+  const obj = JSON.parse(line.trim()); // 处理完整行
+}
+
+// 最长无重复子串 ↔ 「最长无重复 token 序列」
+// 若做重复检测降 Token，可维护 Set + 滑动窗口统计 unique span
+```
+
+滑动窗口的核心是 **维护区间不变量 + 双指针单调移动**——字符串、数组、流缓冲区都能套用。面试先讲 Set 版（直观），再优化 Map 版（O(n) 严格一次遍历），最后挂钩项目 NDJSON 行缓冲，满分。
+
+---
+
