@@ -4963,3 +4963,579 @@ for (const line of lines) {
 
 ---
 
+### 📅 2026-07-03（Day 13）
+
+---
+
+## 【前端核心八股】HTTP 缓存策略：强缓存 vs 协商缓存
+
+### 核心简述
+
+浏览器缓存分 **强缓存（Fresh）** 与 **协商缓存（Revalidation）** 两阶段。强缓存命中时 **不发请求**（200 from disk/memory cache）；协商缓存需 **发条件请求**，由服务端返回 304 或 200 新内容。
+
+```mermaid
+flowchart TB
+    REQ["浏览器请求资源"] --> MEM{"Memory Cache<br/>命中?"}
+    MEM -->|是| USE1["直接使用"]
+    MEM -->|否| DISK{"Disk Cache<br/>命中?"}
+    DISK -->|是| STRONG{"Cache-Control / Expires<br/>未过期?"}
+    STRONG -->|是| USE2["200 from cache<br/>不发网络"]
+    STRONG -->|否| WEAK["发条件请求"]
+    DISK -->|否| NET["网络请求"]
+    WEAK --> ETAG{"If-None-Match<br/>vs ETag?"}
+    ETAG -->|304| USE3["304 用本地副本"]
+    ETAG -->|200| USE4["新内容 + 更新缓存"]
+    WEAK --> LM{"If-Modified-Since<br/>vs Last-Modified?"}
+    LM -->|304| USE3
+    LM -->|200| USE4
+    NET --> RESP["响应头写入缓存"]
+```
+
+**关键响应头对照：**
+
+| 类型 | 响应头 | 请求头 | 精度 | 典型场景 |
+|------|--------|--------|------|----------|
+| **强缓存** | `Cache-Control: max-age=31536000, immutable` | — | 秒级 | 带 hash 的 JS/CSS（`app.[hash].js`） |
+| **强缓存（旧）** | `Expires: Wed, 04 Jul 2027 ...` | — | 绝对时间，受客户端时钟影响 | 遗留 CDN |
+| **协商缓存** | `ETag: "abc123"` | `If-None-Match: "abc123"` | 内容指纹，秒级变更可感知 | HTML、API JSON |
+| **协商缓存（旧）** | `Last-Modified: Tue, 01 Jul ...` | `If-Modified-Since: ...` | 秒级，1s 内多次修改可能漏检 | 静态资源 fallback |
+
+**`Cache-Control` 常用指令：**
+
+```http
+# 静态资源 — 长期强缓存 + 不可变（文件名含 contenthash）
+Cache-Control: public, max-age=31536000, immutable
+
+# HTML 入口 — 不缓存或极短，保证引用的 chunk 能更新
+Cache-Control: no-cache
+# 等价语义：可存本地，但每次使用前必须 revalidate（走协商）
+
+# 敏感数据 — 禁止任何缓存
+Cache-Control: no-store
+
+# Next.js /api/chat 流式接口 — 必须动态
+Cache-Control: no-store, no-cache, must-revalidate
+```
+
+**Memory Cache vs Disk Cache：**
+
+- **Memory Cache**：当前 Tab 进程内，关闭 Tab 即失；优先级高于 Disk；小体积、当前页引用资源。
+- **Disk Cache**：持久化到磁盘，跨 Tab/会话；大文件、音视频、Previously visited 资源。
+- 开发者 **无法直接控制** 存哪一层，由浏览器启发式决定；但 `Cache-Control: no-store` 可禁止写入。
+
+**与 AI 对话项目的映射：**
+
+```typescript
+// app/api/chat/route.ts — 流式 POST，绝不能被 CDN/浏览器缓存
+export const dynamic = 'force-dynamic';
+
+return new Response(stream, {
+  headers: {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',           // SSE/流式 body 禁止缓存
+    'X-Chat-Id': currentChatId,
+  },
+});
+
+// app/api/message/list — 历史消息，短协商缓存可减轻 DB 压力
+// GET + ETag（消息列表 hash）→ 304 省带宽；POST/流式仍 no-store
+```
+
+### 面试满分作答示例
+
+> **面试官：** 强缓存和协商缓存的区别？`no-cache` 和 `no-store` 呢？
+
+**答：**
+
+**强缓存**看 `Cache-Control: max-age` 或 `Expires`，未过期则浏览器 **零网络 RTT**，DevTools 显示 `(disk cache)` 或 `(memory cache)`。
+
+**协商缓存**在过期或 `no-cache` 时触发：浏览器带 `If-None-Match` / `If-Modified-Since` 问服务端「我这份还能用吗？」——304 则复用本地，200 则拉新并更新缓存。
+
+`no-cache` **不是不缓存**，而是 **每次使用前必须验证**（几乎必走协商）。`no-store` 才是 **禁止存储**——银行卡、Chat 流式响应必须用。
+
+优先级：`Cache-Control` > `Expires`；`ETag` > `Last-Modified`（ETag 解决「1 秒内多次修改 Last-Modified 不变」的问题）。
+
+> **追问：** 为什么 Next.js 打包的 JS 可以 `max-age=1年`，HTML 却要 `no-cache`？
+
+**答：**
+
+这是 **「入口短缓存 + 资源长缓存」** 经典策略。HTML 是 **manifest**——引用的 chunk 文件名带 contenthash（`main.a1b2c3.js`）。HTML 用 `no-cache` 保证用户总能拿到最新入口，从而指向最新 hash 资源；旧 hash 文件因 `immutable` 可安全缓存一年，不会错误复用。
+
+AI Chat 前端 bundle 走这套；`/api/chat` 是 **动态流**，必须 `no-store`，否则 Service Worker 或中间代理可能缓冲 half-open stream，导致 SSE 乱序或重复。
+
+> **追问：** 304 响应还有 Body 吗？性能收益在哪？
+
+**答：**
+
+304 **没有响应体**，只有响应头——省的是 **下行带宽** 和 **服务端渲染/读盘**，但 **仍有一次 RTT**（TLS 握手若复用则省握手）。静态大 JS（2MB）304 比 200 省 2MB；小 API JSON 304 收益有限，更适合 **ETag + 短 max-age** 组合。
+
+前端还可配合 **SWR / React Query** 做 **客户端 stale-while-revalidate**：内存层缓存 + 后台刷新，与 HTTP 缓存正交——HTTP 管跨会话，SWR 管 SPA 内导航。
+
+---
+
+## 【Agent 与 AI 前沿】Structured Output：JSON Schema 约束 LLM 输出
+
+### 核心概念
+
+Tool Calling 解决「模型要调什么工具」，**Structured Output** 解决「模型 **普通回复** 也必须符合机器可解析格式」——通过 JSON Schema / Zod 约束字段类型，让 Agent 输出可直接 `JSON.parse` 进 UI 或下游 Pipeline，而非正则从 Markdown 里抠 JSON。
+
+```mermaid
+flowchart LR
+    U["用户"] --> O["Orchestrator"]
+    O --> LLM["LLM<br/>response_format / json_schema"]
+    LLM --> VAL["Schema Validator<br/>Zod / Ajv"]
+    VAL -->|fail| RETRY["重试 + 错误反馈<br/>最多 N 次"]
+    RETRY --> LLM
+    VAL -->|pass| APP["前端渲染 / Tool 链"]
+```
+
+**与 Tool Calling 的分工：**
+
+| 能力 | Structured Output | Tool Calling |
+|------|-------------------|--------------|
+| 目的 | 回复本身是结构化数据 | 回复触发外部函数 |
+| 典型输出 | `{ "title": "...", "tags": [] }` | `{ "name": "search", "arguments": {...} }` |
+| 前端场景 | 表单预填、卡片组件、可编辑 JSON | 查天气、写 DB、发 HTTP |
+| OpenAI API | `response_format: { type: "json_schema", json_schema: {...} }` | `tools: [...]` |
+
+### TypeScript 实现：Zod + 重试闭环
+
+```typescript
+import { z } from 'zod';
+
+/** 聊天标题生成 —— 对标项目 updateChatTitle 的「5~10 字主题」 */
+const ChatTitleSchema = z.object({
+  title: z
+    .string()
+    .min(2)
+    .max(20)
+    .describe('5-10 个汉字的对话主题，无标点'),
+  confidence: z.number().min(0).max(1).optional(),
+});
+
+type ChatTitle = z.infer<typeof ChatTitleSchema>;
+
+interface LlmClient {
+  completeStructured<T>(
+    prompt: string,
+    schema: z.ZodType<T>,
+    options?: { maxRetries?: number },
+  ): Promise<T>;
+}
+
+/** 解析 + 校验 + 带错误反馈的重试 */
+async function completeWithSchema<T>(
+  rawComplete: (prompt: string) => Promise<string>,
+  prompt: string,
+  schema: z.ZodType<T>,
+  maxRetries = 3,
+): Promise<T> {
+  let lastError = '';
+  let currentPrompt = prompt;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const raw = await rawComplete(currentPrompt);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      lastError = `Invalid JSON: ${raw.slice(0, 200)}`;
+      currentPrompt = `${prompt}\n\n上次输出不是合法 JSON：${lastError}\n请只输出 JSON。`;
+      continue;
+    }
+
+    const result = schema.safeParse(parsed);
+    if (result.success) return result.data;
+
+    lastError = result.error.flatten().fieldErrors as unknown as string;
+    currentPrompt = `${prompt}\n\nSchema 校验失败：${JSON.stringify(result.error.flatten())}\n请修正后重试。`;
+  }
+
+  throw new Error(`Structured output failed after ${maxRetries} retries: ${lastError}`);
+}
+
+/** 标题生成 Agent —— 替换项目里「流式拼字符串再 trim」的脆弱路径 */
+async function generateChatTitle(
+  messages: { role: string; content: string }[],
+  llm: LlmClient,
+): Promise<string> {
+  const summary = messages
+    .slice(-4)
+    .map((m) => `${m.role}: ${m.content.slice(0, 200)}`)
+    .join('\n');
+
+  const result = await llm.completeStructured(
+    `根据对话生成主题 JSON：\n${summary}`,
+    ChatTitleSchema,
+  );
+  return result.title;
+}
+```
+
+### OpenAI 原生 JSON Schema 模式
+
+```typescript
+type ResponseFormat =
+  | { type: 'json_object' }
+  | {
+      type: 'json_schema';
+      json_schema: {
+        name: 'chat_title';
+        strict: true;
+        schema: {
+          type: 'object';
+          properties: {
+            title: { type: 'string', description: '5-10字主题' };
+          };
+          required: ['title'];
+          additionalProperties: false;
+        };
+      };
+    };
+
+async function openAiStructuredTitle(userContent: string): Promise<ChatTitle> {
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${API_KEY}` },
+    body: JSON.stringify({
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: userContent }],
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'chat_title',
+          strict: true,
+          schema: {
+            type: 'object',
+            properties: { title: { type: 'string' } },
+            required: ['title'],
+            additionalProperties: false,
+          },
+        },
+      },
+    }),
+  });
+  const json = (await res.json()) as {
+    choices: Array<{ message: { content: string } }>;
+  };
+  return ChatTitleSchema.parse(JSON.parse(json.choices[0]!.message.content));
+}
+```
+
+### 工程要点（面试加分）
+
+1. **strict mode**：`additionalProperties: false` 防止模型「加戏」多余字段。
+2. **流式 + Structured Output 冲突**：JSON 未完整前不能 parse——要么等流结束再一次校验，要么用 **partial JSON parser**（如 `@streamparser/json`）做 UI 渐进展示。
+3. **降级**：Schema 三次失败 → fallback 到纯文本标题或「新对话」。
+4. **安全**：Structured Output 仍是模型生成，**不能替代 XSS 消毒**——`title` 进 DOM 前仍要 `textContent` 或 DOMPurify。
+
+---
+
+## 【AI 智能对话项目·面试深挖】SSE 断线重连、流中断与消息幂等补发
+
+### ① 面试官连环陷阱
+
+**Q1：** 用户 Wi-Fi 闪断，`fetch('/api/chat')` 的 `ReadableStream` 中途报错——UI 上 assistant 气泡只显示半句话，刷新页面后呢？
+
+**Q2：** 项目 `route.ts` 在 `finally` 里才 `prisma.message.create` 持久化 assistant——流中断时 DB 里有没有这条消息？和前端 `streamingId` 状态一致吗？
+
+**Q3：** 用户点「重新生成」——如果上次 assistant 已写入 DB，会不会出现 **duplicate assistant** 或 **user 消息重复 upsert**？
+
+**Q4：** deepseek-r1 的 NDJSON 流断在中间一行 `{ "r": "思`——`ndjsonBuffer` 里残留半行 JSON，重连后你怎么保证 **reasoning / content 不丢不重**？
+
+**Q5：** 为什么不用标准 `EventSource` + `Last-Event-ID`？`POST` 带 message body 的 Chat Completions 能用 EventSource 吗？
+
+### ② 核心破题方案
+
+**现状梳理（基于 `ChatInput.tsx` + `app/api/chat/route.ts`）：**
+
+```typescript
+// 前端：AbortController 仅处理用户主动 stop，网络错误只 console.error
+catch (e) {
+  console.error('/api/chat 网络错误:', e);
+  return; // ❌ 无重试、无 partial 持久化提示
+}
+
+// 后端：assistant 仅在 stream 正常走完 finally 时落库
+finally {
+  if (shouldPersist && assistantReply) {
+    await prisma.message.create({ ... }); // ❌ 中断则 DB 无记录
+  }
+}
+```
+
+**方案 A — 前端指数退避重试（同 idempotency key）：**
+
+```typescript
+type StreamResumeState = {
+  assistantId: string;
+  userMessageId: string;
+  chatId: string;
+  contentOffset: number;       // 已确认渲染的字符数
+  reasoningOffset: number;
+  ndjsonBuffer: string;
+};
+
+async function fetchChatWithRetry(
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  maxAttempts = 3,
+): Promise<Response> {
+  let delay = 1000;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': String(body.messageId), // 防重复扣费/重复 user upsert
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (res.ok) return res;
+      if (res.status >= 500 && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, delay));
+        delay *= 2;
+        continue;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    } catch (e) {
+      if (signal.aborted) throw e;
+      if (attempt === maxAttempts) throw e;
+      await new Promise((r) => setTimeout(r, delay));
+      delay *= 2;
+    }
+  }
+  throw new Error('unreachable');
+}
+```
+
+**方案 B — 后端分段 checkpoint（推荐大厂叙事）：**
+
+```typescript
+// route.ts — 每 N 字符或每 2s 写一次 partial content（需 schema 加 partial 字段或单独表）
+let assistantReply = '';
+const flushPartial = debounce(async () => {
+  await prisma.message.upsert({
+    where: { id: assistantMessageId },
+    create: {
+      id: assistantMessageId,
+      chatId: currentChatId,
+      role: 'assistant',
+      content: assistantReply,
+      status: 'streaming',
+    },
+    update: { content: assistantReply },
+  });
+}, 2000);
+
+// stream 正常结束
+await prisma.message.update({
+  where: { id: assistantMessageId },
+  data: { content: assistantReply, status: 'complete' },
+});
+```
+
+**方案 C — 真·SSE 重连（若改为 GET SSE 代理）：**
+
+```typescript
+// 仅适用于「服务端维护 generation job id」架构
+const es = new EventSource(`/api/chat/stream?jobId=${jobId}&cursor=${byteOffset}`);
+es.addEventListener('delta', (e) => appendContent(e.data));
+es.addEventListener('done', () => es.close());
+// 浏览器 EventSource 自带 Last-Event-ID 重连，但只支持 GET
+```
+
+**NDJSON 断行恢复：**
+
+```typescript
+function parseNdjsonChunk(
+  buffer: string,
+  chunk: string,
+): { lines: Array<{ r?: string; c?: string }>; rest: string } {
+  const combined = buffer + chunk;
+  const parts = combined.split('\n');
+  const rest = parts.pop() ?? '';
+  const lines: Array<{ r?: string; c?: string }> = [];
+  for (const line of parts) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      lines.push(JSON.parse(trimmed) as { r?: string; c?: string });
+    } catch {
+      // 半行留在 rest（已通过 pop 保证）
+    }
+  }
+  return { lines, rest };
+}
+// 重连策略：rest buffer 随 StreamResumeState 持久化到 sessionStorage
+```
+
+**重新生成幂等：**
+
+```typescript
+// 重新生成前：删除/标记旧 assistant，而非 append 第二条
+async function regenerate(lastUserMsg: Message) {
+  const staleAssistant = messageList.at(-1);
+  if (staleAssistant?.role === 'assistant') {
+    await fetch(`/api/message/delete?id=${staleAssistant.id}`, { method: 'DELETE' });
+    dispatch({ type: ActionType.REMOVE_MESSAGE, message: staleAssistant });
+  }
+  const newAssistantId = uuidv4();
+  // 新流用新 assistantId，user messageId 不变 → upsert 幂等
+  await doSend(messageList.slice(0, -1).concat(/* user only */));
+}
+```
+
+### ③ 满分话术
+
+> **面试官：** 流式对话断线了怎么办？
+
+**答：**
+
+我项目当前用 **`fetch + ReadableStream`**，不是 `EventSource`——因为 Chat Completions 是 **POST 带 messages body**，EventSource 只支持 GET，没法直接套 `Last-Event-ID`。
+
+生产级我会做 **三层**：
+
+1. **前端**：网络错误指数退避重试 3 次，请求头带 **`Idempotency-Key: userMessageId`**，配合后端 `prisma.message.upsert(where: { id: messageId })` 避免 user 消息重复；UI 保留 partial content，重试时 **同一 `assistantId`** 继续 append，而非新建气泡。
+2. **后端**：stream 过程中 **debounce 写 partial** 到 DB（或 Redis），中断后刷新页面仍能从 `/api/message/list` 拉到半条；完成时标记 `status: complete`。
+3. **NDJSON（deepseek-r1）**：`ndjsonBuffer` 存 sessionStorage，重连后先 flush buffer 再读新 chunk，避免半行 JSON 丢 reasoning。
+
+**主动停止** 和 **异常断线** 要区分：项目已有 `AbortController` + `stopRef`，中断且无内容会 `REMOVE_MESSAGE`——这是 UX 正确路径；异常断线则应 **保留 partial + 展示「继续生成」按钮**，而不是静默失败。
+
+> **追问：** 为什么不在每个 token 都写 DB？
+
+**答：**
+
+Token 级写入 QPS 太高，会把 Postgres 打爆。工业界用 **时间 debounce（2s）+ 字符阈值（512 chars）** 折中；或 **流式只写 Redis**，完成后再一次 fsync 到 DB。前端侧仍用 rAF 节流 dispatch，两层频率解耦。
+
+---
+
+## 【秋招必考手撕题】Promise.all 与 Promise.race 原生实现
+
+> 今日为 **前端核心 API 日**（Day 13，奇数日）。Promise 组合 API 是异步编程基础，大厂常考「手写 + 边界 + 与 async/await 关系」。
+
+### 题目
+
+实现 `promiseAll` 与 `promiseRace`，行为与原生 `Promise.all` / `Promise.race` 一致。
+
+```typescript
+function promiseAll<T>(iterable: Iterable<T | PromiseLike<T>>): Promise<T[]>;
+function promiseRace<T>(iterable: Iterable<T | PromiseLike<T>>): Promise<T>;
+```
+
+### promiseAll 思路
+
+- 输入 **可迭代**（数组、Set、类数组均可）；空 iterable → **立即 `Promise.resolve([])`**。
+- 维护 `resolvedCount` 与结果数组 `results[i]` 保序。
+- **任一 reject → 立即 reject**（fail-fast），与原生一致。
+- 非 Promise 值用 `Promise.resolve` 包装。
+
+### 完整实现（TypeScript）
+
+```typescript
+function promiseAll<T>(iterable: Iterable<T | PromiseLike<T>>): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    const items = Array.from(iterable);
+    const len = items.length;
+
+    if (len === 0) {
+      resolve([]);
+      return;
+    }
+
+    const results: T[] = new Array(len);
+    let settled = 0;
+
+    items.forEach((item, index) => {
+      Promise.resolve(item).then(
+        (value) => {
+          results[index] = value;
+          settled += 1;
+          if (settled === len) resolve(results);
+        },
+        reject, // 任一失败，整体 reject
+      );
+    });
+  });
+}
+
+function promiseRace<T>(iterable: Iterable<T | PromiseLike<T>>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const items = Array.from(iterable);
+
+    if (items.length === 0) {
+      // 原生 Promise.race([]) → 永久 pending
+      return;
+    }
+
+    items.forEach((item) => {
+      Promise.resolve(item).then(resolve, reject);
+    });
+  });
+}
+
+/** 加分：Promise.allSettled —— 永不 reject */
+type SettledResult<T> =
+  | { status: 'fulfilled'; value: T }
+  | { status: 'rejected'; reason: unknown };
+
+function promiseAllSettled<T>(
+  iterable: Iterable<T | PromiseLike<T>>,
+): Promise<SettledResult<T>[]> {
+  return promiseAll(
+    Array.from(iterable).map((item) =>
+      Promise.resolve(item).then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason) => ({ status: 'rejected' as const, reason }),
+      ),
+    ),
+  );
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 行为 |
+|-----------|------|
+| `promiseAll([])` | 立即 resolve `[]` |
+| `promiseRace([])` | **永久 pending**（原生行为，面试常考） |
+| iterable 含非 Promise | `Promise.resolve` 包装，同步值下一 microtask fulfill |
+| 同一 Promise 多次引用 | 各自 then，结果写不同 index（all）或先 fulfill 者赢（race） |
+| all 中先 reject | 立即 reject，其余 then 仍会执行但结果被忽略 |
+| 稀疏数组 `[1, , 3]` | `Array.from` 保留 empty → `undefined` 作为 item |
+
+### 时空复杂度
+
+- **promiseAll**：时间 O(n)（并行等待最慢一个）；空间 O(n) 存结果。
+- **promiseRace**：时间 O(1) 决策（首个 settle）；空间 O(1) 额外（不含输入）。
+- 均为 **异步调度**，每个 then 占一个 microtask。
+
+### 与 AI 对话项目的关联
+
+```typescript
+// 并行：拉历史消息 + 聊天列表 + 用户偏好
+const [messages, chatList] = await promiseAll([
+  fetch(`/api/message/list?chatId=${id}`).then((r) => r.json()),
+  fetch('/api/chat/list').then((r) => r.json()),
+]);
+
+// race：流式首 token 超时降级
+const reply = await promiseRace([
+  streamChatCompletion(body),
+  new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error('TTFT timeout')), 15_000),
+  ),
+]);
+
+// allSettled：多附件解析 docx/pdf —— 单个失败不阻塞其余
+const parsed = await promiseAllSettled(
+  files.map((f) => parseAttachment(f)),
+);
+```
+
+**口述模板：** 先写 `promiseAll` 保序 + fail-fast，再写 `promiseRace` 循环 `Promise.resolve(item).then(resolve, reject)`；主动提 **空数组 race 永久 pending** 和 **allSettled 业务场景**，直接拉到项目多附件并行解析，满分。
+
+---
+
