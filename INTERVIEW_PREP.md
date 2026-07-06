@@ -5539,3 +5539,492 @@ const parsed = await promiseAllSettled(
 
 ---
 
+### 📅 2026-07-06（Day 14）
+
+---
+
+## 【前端核心八股】Core Web Vitals：LCP / INP / CLS 与 AI 对话页性能治理
+
+### 核心简述
+
+Google **Core Web Vitals（CWV）** 是衡量真实用户体验的三项指标，直接影响 SEO 与大厂性能面试评分标准：
+
+| 指标 | 全称 | 衡量什么 | Good 阈值 | 主线程关联 |
+|------|------|----------|-----------|------------|
+| **LCP** | Largest Contentful Paint | 最大内容绘制时间（首屏主内容可见） | ≤ 2.5s | 资源加载 + 渲染阻塞 |
+| **INP** | Interaction to Next Paint | 交互到下一帧绘制的延迟（取代 FID） | ≤ 200ms | 长任务 + 事件处理 |
+| **CLS** | Cumulative Layout Shift | 累计布局偏移（视觉稳定性） | ≤ 0.1 | 无尺寸媒体、动态插入 DOM |
+
+**测量链路：**
+
+```mermaid
+flowchart LR
+    NAV["navigationStart"] --> TTFB["TTFB<br/>首字节"]
+    TTFB --> FCP["FCP<br/>首次绘制"]
+    FCP --> LCP["LCP<br/>最大元素 paint"]
+    INPUT["用户 click/keydown"] --> INP["INP<br/>input delay + processing + paint"]
+    DOM["DOM 插入/字体/图片"] --> CLS["CLS<br/>layout shift 累加"]
+```
+
+**LCP 元素候选：** `<img>`、`<video>` poster、带背景图的块、最大文本块（`<p>`/`<h1>`）。AI 对话页 LCP 通常是 **首屏 Welcome 区** 或 **首条 assistant Markdown 气泡**。
+
+**INP 计算（2024+ 取代 FID）：** 页面生命周期内所有交互（click、keydown、pointer）的 **p98 延迟** = `input delay`（等主线程空闲）+ `processing time`（事件处理器 + React commit）+ `presentation delay`（到下一帧 paint）。单次 spike 不会拉垮 INP，但 **流式 SSE 每 token 触发 setState + 全量 Markdown 重解析** 会让 p98 爆炸。
+
+**CLS 常见元凶：**
+
+- 图片/iframe 无 `width/height` 或 `aspect-ratio`
+- Web 字体 FOIT/FOUT 导致文字 reflow
+- 流式 Markdown 渲染：代码块 SyntaxHighlighter 异步撑高 → 下方消息跳动
+- 虚拟列表 `estimateSize` 偏差大 → scrollHeight 突变
+
+**优化手段对照 AI 对话场景：**
+
+```typescript
+// 1. LCP：首屏关键 CSS 内联，Markdown chunk 懒加载
+const Markdown = dynamic(() => import('@/components/common/Markdowm'), {
+  ssr: false,
+  loading: () => <div className="h-24 animate-pulse bg-gray-100" />,
+});
+
+// 2. INP：流式 append 用 startTransition 降优先级
+import { startTransition } from 'react';
+
+function appendStreamToken(dispatch: Dispatch, id: string, delta: string) {
+  startTransition(() => {
+    dispatch({ type: ActionType.APPEND_CONTENT, id, delta });
+  });
+}
+
+// 3. CLS：代码块预留 min-height；图片强制 aspect-ratio
+<img src={url} width={800} height={450} className="aspect-video w-full" alt="" />;
+
+// 4. 观测：web-vitals 上报
+import { onLCP, onINP, onCLS } from 'web-vitals';
+
+function reportMetric(metric: { name: string; value: number; id: string }) {
+  navigator.sendBeacon('/api/vitals', JSON.stringify(metric));
+}
+onLCP(reportMetric);
+onINP(reportMetric);
+onCLS(reportMetric);
+```
+
+**Performance API 快速定位长任务：**
+
+```typescript
+const observer = new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) {
+    if (entry.duration > 50) {
+      console.warn('[Long Task]', entry.duration, 'ms', entry.name);
+    }
+  }
+});
+observer.observe({ type: 'longtask', buffered: true });
+```
+
+### 面试满分作答示例
+
+> **面试官：** 你的 AI 对话页怎么优化 Core Web Vitals？INP 和 FID 有什么区别？
+
+**答：**
+
+我会按 **LCP → INP → CLS** 分三层治理：
+
+1. **LCP**：Next.js 路由级 code splitting，首屏不加载 `react-syntax-highlighter`（体积大）；Welcome 静态内容 SSR，首条消息 Markdown 组件 dynamic import；API 走 Edge 降低 TTFB。
+2. **INP（取代 FID）**：FID 只量**第一次**交互，INP 量**全生命周期 p98**，更能反映流式对话的持续卡顿。我的项目 `MessageList` 在 SSE 期间频繁 dispatch，我会用 `startTransition` 包裹 append，配合 rAF 节流（每帧最多 commit 一次 content）；输入框 onChange 保持 SyncLane 高优先级。
+3. **CLS**：Markdown 流式渲染时，未闭合的 ` ``` ` _fence 会导致 DOM 结构剧变——我会对 streaming 消息用 **纯文本预览 + 流结束后一次性 Markdown 解析**，或 `content-visibility: auto` + 固定 `min-height`；虚拟列表 `measureElement` 动态校准高度，避免 `estimateSize: 180` 与实际 800px 代码块差太远。
+
+**追问：** 怎么验证优化有效？
+
+**答：** 三层验证——① Chrome DevTools Performance 录 Long Task；② Lighthouse CI 门禁 LCP/INP/CLS；③ 生产 `web-vitals` + `sendBeacon` 按 `chatId/streaming` 维度分桶，对比优化前后 p75/p98。AI 产品还要单独看 **TTFT（Time To First Token）**，它不进 CWV 但决定用户感知。
+
+---
+
+## 【Agent 与 AI 前沿】KV Cache 与 Prompt Cache：推理加速与 Agent 成本工程
+
+### 核心概念
+
+大模型推理成本 = **Prefill（处理输入 prompt）** + **Decode（逐 token 生成）**。Agent 多轮对话、RAG 长上下文场景下，Prefill 占大头。**KV Cache** 和 **Prompt Cache** 是工业界降本增效的两把刀。
+
+```mermaid
+flowchart TB
+    subgraph Prefill["Prefill 阶段"]
+        TOK["输入 tokens"] --> ATT["Self-Attention"]
+        ATT --> KV["写入 K/V Cache<br/>每层 (seq_len × d_kv)"]
+    end
+    subgraph Decode["Decode 阶段（逐 token）"]
+        NEW["新 token q"] --> ATT2["Attention(q, cached K/V)"]
+        ATT2 --> OUT["输出 logits"]
+        OUT --> APPEND["新 token 的 K/V append 到 cache"]
+    end
+    subgraph PromptCache["Prompt Cache（厂商层）"]
+        PREFIX["相同 system + tools 前缀"] --> HIT["缓存 prefill 结果<br/>按 token 计费折扣"]
+    end
+```
+
+**KV Cache 原理：**
+
+- Transformer 每层 Attention 需缓存历史 token 的 **Key / Value 矩阵**，避免每生成 1 token 重算全文 Attention。
+- 显存占用近似：`2 × num_layers × num_heads × head_dim × seq_len × batch × dtype_bytes`。
+- **Context 越长 → KV Cache 线性膨胀** → 长对话 Agent 的瓶颈常在 GPU 显存而非算力。
+
+**Prompt Cache（OpenAI / Anthropic 等）：**
+
+- 对 **固定前缀**（system prompt、tool schema、RAG 文档块）做哈希，命中则 Prefill 阶段跳过重复计算，按 **cached input tokens** 低价计费。
+- Agent 工程要点：**把稳定内容放前缀、可变内容放后缀**——system + tools 定义 + 检索文档放前面，user 最新问题放最后。
+
+**TypeScript Agent 侧的 Cache 友好 Prompt 组装：**
+
+```typescript
+interface CachedPromptParts {
+  /** 稳定前缀 —— 尽量命中 Prompt Cache */
+  systemBlock: string;
+  toolDefinitions: string;
+  ragContext: string;
+  /** 可变后缀 —— 每轮变化 */
+  recentTurns: ChatMessage[];
+  userQuery: string;
+}
+
+function buildMessages(parts: CachedPromptParts): ChatMessage[] {
+  // 顺序固定：system → tools 说明 → RAG → 历史 → 当前 user
+  const stablePrefix = [
+    { role: 'system' as const, content: parts.systemBlock },
+    { role: 'system' as const, content: parts.toolDefinitions },
+    ...(parts.ragContext
+      ? [{ role: 'system' as const, content: `参考文档：\n${parts.ragContext}` }]
+      : []),
+  ];
+
+  return [
+    ...stablePrefix,
+    ...parts.recentTurns,
+    { role: 'user' as const, content: parts.userQuery },
+  ];
+}
+
+/** 前端 context 裁剪也要「保留后缀、裁前缀」——与 KV Cache 友好策略一致 */
+function trimHistoryForCache(
+  messages: ChatMessage[],
+  maxTokens: number,
+  estimate: (t: string) => number,
+): ChatMessage[] {
+  const systemMsgs = messages.filter((m) => m.role === 'system');
+  const rest = messages.filter((m) => m.role !== 'system');
+  let budget = maxTokens - systemMsgs.reduce((s, m) => s + estimate(m.content), 0);
+
+  // 从旧到新保留最近轮次（后缀优先）
+  const kept: ChatMessage[] = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const cost = estimate(rest[i].content);
+    if (budget - cost < 0) break;
+    budget -= cost;
+    kept.unshift(rest[i]);
+  }
+  return [...systemMsgs, ...kept];
+}
+```
+
+**Multi-Agent / Tool Calling 场景的 Cache 失效点：**
+
+| 操作 | 对 KV / Prompt Cache 的影响 |
+|------|----------------------------|
+| 修改 system prompt 一字 | 前缀 hash 变，整段 cache miss |
+| 动态插入当前时间 | 破坏前缀稳定性，慎用 |
+| Tool result 插入中间 | 后续 token 的 cache 全部失效 |
+| 滑动窗口裁历史 | 仅影响 suffix，前缀 RAG 仍可命中 |
+
+**工程最佳实践：**
+
+1. **System Prompt 版本化**：`system@v3` 哈希稳定，改 prompt 发新版而非热改字符串。
+2. **RAG 文档分块 hash**：相同检索结果复用同一前缀块。
+3. **前端 `contextChatCrop.ts` 对齐后端策略**：项目已做「保留 system + 最近 N 轮」，面试可升级为「suffix-preserving truncation + token budget 预留 output」。
+4. **监控**：记录 `cached_tokens / total_input_tokens` 比率，Agent 成本高时先查 cache 命中率而非盲目换小模型。
+
+### 面试话术
+
+> **面试官：** Agent 多轮对话越来越慢、越来越贵，你怎么优化？
+
+**答：**
+
+先区分 **Prefill 贵** 还是 **Decode 贵**。多轮 Agent 通常是 Prefill 随 context 线性涨——三层优化：
+
+1. **Prompt 结构**：system + tool schema + RAG 放固定前缀，利用 **Prompt Cache**；user 新问题放最后。禁止在 system 里写 `当前时间 ${Date.now()}`。
+2. **Context 裁剪**：前端 `cropChatMessagesForApi` 启发式估 token，保留最近轮 + system；长附件用摘要替代全文。裁剪策略 **删旧保新**，与 KV Cache 的 suffix 追加模型一致。
+3. **架构层**：短记忆放 context，长记忆放向量库按需 RAG 注入——不是无限堆 history。Tool 结果过大时 **summarize-then-inject**，避免一次 tool call 撑爆 128k window。
+
+**加分：** 提到 **PagedAttention（vLLM）** 解决 KV Cache 显存碎片，或 **Speculative Decoding** 加速 Decode——展示你懂推理栈，不只是调 API。
+
+---
+
+## 【AI 智能对话项目·面试深挖】流式 Markdown 渲染的性能陷阱与 XSS 防御
+
+### ① 面试官连环陷阱
+
+> **Q1：** 你的 `MessageList` 里流式输出时 `<Markdown>{message.content + "▍"}</Markdown>`，每个 token 都触发一次 `react-markdown` 全量 parse，主线程会发生什么？
+
+> **Q2：** 流式过程中 ` ```js\nconsole.log` 还没闭合 fence，Markdown AST 会怎么变？用户看到什么？CLS 呢？
+
+> **Q3：** `react-markdown` 默认会渲染 HTML 吗？如果模型输出 `<img src=x onerror=alert(1)>` 或 `[click](javascript:alert(1))`，你的项目能防住吗？
+
+> **Q4：** 你说用 `memo(Markdown)` 优化——流式时 `children` 每帧都变，memo 还有用吗？和 `useMemo` 包 `components` 谁收益大？
+
+> **Q5：** 如果要加 LaTeX（`$E=mc^2$`）流式渲染，比 Markdown 多哪几层坑？
+
+### ② 核心破题方案（结合 `react-llm-Chat` 真实代码）
+
+**现状梳理（仓库真实栈）：**
+
+- `components/common/Markdowm.tsx`：`react-markdown` + `remark-gfm` + 自定义 `code` → `SyntaxHighlighter`
+- `MessageList.tsx` L165：流式时 **每个 token 全量 re-parse** + 光标 `▍`
+- **无** `rehype-sanitize` / `DOMPurify`；`react-markdown` v9+ 默认 **不解析 raw HTML**（`<tag>` 当文本），但 **链接协议、图片 URL** 仍需管控
+- 虚拟滚动 `@tanstack/react-virtual` + `estimateSize: 180`，长代码块高度偏差 → CLS 风险
+
+**性能方案分层：**
+
+```typescript
+/** 策略 A：流式期间纯文本，结束后 Markdown（INP 最优） */
+function StreamingMessageBody({
+  content,
+  isStreaming,
+}: {
+  content: string;
+  isStreaming: boolean;
+}) {
+  if (isStreaming) {
+    return (
+      <pre className="whitespace-pre-wrap break-words font-sans text-base leading-relaxed">
+        {content}
+        <span className="animate-pulse">▍</span>
+      </pre>
+    );
+  }
+  return <Markdown>{content}</Markdown>;
+}
+
+/** 策略 B：节流 Markdown 重解析（平衡体验） */
+function useThrottledMarkdown(source: string, isStreaming: boolean, ms = 100) {
+  const [display, setDisplay] = useState(source);
+  useEffect(() => {
+    if (!isStreaming) {
+      setDisplay(source);
+      return;
+    }
+    const id = setTimeout(() => setDisplay(source), ms);
+    return () => clearTimeout(id);
+  }, [source, isStreaming, ms]);
+  return display;
+}
+
+/** 策略 C：rAF 合并 dispatch（Reducer 层，配合 AppReducer） */
+let pendingDelta = '';
+let rafId: number | null = null;
+
+function scheduleAppend(dispatch: Dispatch, id: string, delta: string) {
+  pendingDelta += delta;
+  if (rafId != null) return;
+  rafId = requestAnimationFrame(() => {
+    const batch = pendingDelta;
+    pendingDelta = '';
+    rafId = null;
+    startTransition(() => {
+      dispatch({ type: ActionType.APPEND_CONTENT, id, delta: batch });
+    });
+  });
+}
+```
+
+**XSS 防御纵深：**
+
+```typescript
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import type { Components } from 'react-markdown';
+
+const sanitizeSchema = {
+  ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: ['http', 'https', 'mailto'], // 禁 javascript:
+    src: ['http', 'https'],
+  },
+};
+
+function SafeMarkdown({ children }: { children: string }) {
+  const components = useMemo<Components>(
+    () => ({
+      a({ href, children: linkChildren }) {
+        const safe = href && /^(https?:|mailto:)/.test(href) ? href : undefined;
+        return (
+          <a href={safe} target="_blank" rel="noopener noreferrer">
+            {linkChildren}
+          </a>
+        );
+      },
+      img({ src, alt }) {
+        if (!src || !/^https?:/.test(src)) return null;
+        return <img src={src} alt={alt ?? ''} loading="lazy" width={600} height={400} />;
+      },
+      code({ className, children, ...props }) {
+        // 现有 CodeBlock 逻辑...
+        const text = String(children);
+        if (text.includes('\n')) {
+          return <CodeBlock language={match?.[1] ?? 'text'}>{text}</CodeBlock>;
+        }
+        return (
+          <code className={className} {...props}>
+            {children}
+          </code>
+        );
+      },
+    }),
+    [],
+  );
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
+      components={components}
+    >
+      {children}
+    </ReactMarkdown>
+  );
+}
+```
+
+**LaTeX 流式额外坑（加分项）：**
+
+- `$...$` 未闭合时 KaTeX 报错 → 流式应用 **延迟渲染**：检测到成对 delimiter 再 `katex.renderToString`
+- 数学公式 DOM 高度与纯文本差异大 → **CLS 重灾区**，需 skeleton 占位
+- KaTeX `trust: false` 禁 `\href`；配合 CSP：`script-src 'self'; style-src 'self' 'unsafe-inline'`
+
+**虚拟滚动 + 流式联动：**
+
+```typescript
+// measureElement 动态高度，替代固定 estimateSize: 180
+const rowVirtualizer = useVirtualizer({
+  count: messageList.length,
+  getScrollElement: () => containerRef.current,
+  estimateSize: () => 180,
+  overscan: 6,
+  measureElement: (el) => el.getBoundingClientRect().height,
+});
+```
+
+### ③ 满分话术
+
+> **面试官：** 流式 Markdown 怎么既不卡又安全？
+
+**答：**
+
+我们项目用 `react-markdown` + `remark-gfm`，流式时在 `MessageList` 把 **每个 SSE chunk 直接 append 到 content 再整段喂给 Markdown**——能跑，但生产环境我会改两层：
+
+**性能层：** SSE chunk 在 Reducer 里 **rAF 批量合并**，`startTransition` 降低优先级；流式进行中 **纯文本 + 光标**（策略 A），`onDone` 再一次性 Markdown——把 INP 从「每 token 一次 mdast 构建」降到「每消息一次」。若必须实时渲染，100ms throttle + `memo` 非流式历史消息（`children` 不变才 skip）。
+
+**安全层：** `react-markdown` 默认 escape raw HTML，但 **链接 href、图片 src** 仍要防 `javascript:` 和数据 URI。我会加 **`rehype-sanitize`** 白名单 + 自定义 `a/img` 组件 double-check；CSP 设 `default-src 'self'`。用户上传附件走 **`parseAttachment` 服务端清洗**，不直接把 docx 转 HTML 盲插 DOM。
+
+**CLS：** 代码块用 `SyntaxHighlighter` 异步撑高——给 streaming 消息 `min-height: 4rem`，虚拟列表开 **`measureElement`** 校准，避免 `estimateSize: 180` 对 500 行代码块严重低估。
+
+> **追问：** `memo(Markdown)` 有用吗？
+
+**答：** 对流式 **当前条** 几乎无效——`children` 每帧变。但对 **历史消息** 非常有效：同一轮渲染里只有最后一条在变，上面 N-1 条 memo 全 skip re-parse。所以 memo 要配合 **列表项 stable key（message.id）** 和 **分离 streamingId 标记**，别把整个 list map 成新组件。
+
+---
+
+## 【秋招必考手撕题】LeetCode 322 · 零钱兑换（完全背包 DP）
+
+> 今日为 **算法日**（Day 14，偶数日）。322 是「凑金额最少硬币数」经典完全背包 DP，大厂常作为 DP 入门 follow-up 的前置题。
+
+### 题目
+
+给定硬币面额数组 `coins` 和总金额 `amount`，求凑成总金额所需的 **最少硬币个数**。若无法凑成，返回 `-1`。每种硬币数量无限。
+
+```typescript
+function coinChange(coins: number[], amount: number): number;
+// 示例：coins = [1,2,5], amount = 11 → 3（5+5+1）
+// 示例：coins = [2], amount = 3 → -1
+```
+
+### 思路
+
+- 定义 `dp[i]` = 凑金额 `i` 所需最少硬币数，初始 `dp[0] = 0`，其余 `Infinity`。
+- **完全背包**：外层遍历金额 `i = 1..amount`，内层遍历硬币 `c`，状态转移：
+
+  `dp[i] = min(dp[i], dp[i - c] + 1)`，其中 `i >= c` 且 `dp[i-c]` 可达。
+
+- 与 518「零钱兑换 II」（求组合数）对比：322 内层 coin 顺序无关（min 交换律）；518 求 permutations 时外层 coin 内层 amount。
+
+### 完整实现（TypeScript）
+
+```typescript
+function coinChange(coins: number[], amount: number): number {
+  if (amount === 0) return 0;
+  if (coins.length === 0) return -1;
+
+  const dp = new Array<number>(amount + 1).fill(Infinity);
+  dp[0] = 0;
+
+  for (let i = 1; i <= amount; i++) {
+    for (const coin of coins) {
+      if (coin > i) continue;
+      if (dp[i - coin] === Infinity) continue;
+      dp[i] = Math.min(dp[i], dp[i - coin] + 1);
+    }
+  }
+
+  return dp[amount] === Infinity ? -1 : dp[amount];
+}
+
+/** BFS 解法（同等正确，面试可作 alternative） */
+function coinChangeBfs(coins: number[], amount: number): number {
+  if (amount === 0) return 0;
+  const queue: Array<[number, number]> = [[0, 0]]; // [sum, count]
+  const visited = new Set<number>([0]);
+
+  while (queue.length > 0) {
+    const [sum, count] = queue.shift()!;
+    for (const c of coins) {
+      const next = sum + c;
+      if (next === amount) return count + 1;
+      if (next > amount || visited.has(next)) continue;
+      visited.add(next);
+      queue.push([next, count + 1]);
+    }
+  }
+  return -1;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 期望 |
+|-----------|------|
+| `amount === 0` | `0`（零硬币） |
+| `coins` 为空 | `-1`（除非 amount 为 0） |
+| 硬币面额 > amount | 该 coin 跳过 |
+| 重复面额 `[1,1,2]` | 先去重或 DP 仍正确（冗余计算） |
+| 大 amount（10⁵） | DP O(amount × coins)，注意 TLE；BFS 同样 |
+| 无法凑整 | `dp[amount] === Infinity` → `-1` |
+
+### 时空复杂度
+
+- **DP**：时间 O(amount × |coins|)，空间 O(amount)。
+- **BFS**：最坏 O(amount × |coins|)，空间 O(amount) 存 visited。
+- 可滚动优化：一维 dp 已是最简，无需压缩。
+
+### 与 AI 对话项目的关联
+
+```typescript
+/** 类比：Token 预算下「最少裁剪轮次」——每轮裁剪 k tokens，求覆盖 overflow 的最少操作数 */
+function minCropSteps(overflow: number, chunkSizes: number[]): number {
+  return coinChange(chunkSizes, overflow);
+}
+
+// contextChatCrop.ts 里是「保留最近消息」而非最少硬币——
+// 面试可答：322 是资源凑整优化；项目是 suffix-preserving 启发式裁剪，目标函数不同
+```
+
+**口述模板：** 先讲 `dp[i] = min(dp[i], dp[i-c]+1)` 完全背包，提 `dp[0]=0` 初始化；主动对比 **518 组合数** 和 **BFS 层序**；边界强调 `Infinity → -1` 和 `amount=0 → 0`；最后挂钩项目 **token 预算凑整**，展示 DP 思维迁移到 AI 工程。
+
+---
+
