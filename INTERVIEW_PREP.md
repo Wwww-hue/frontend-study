@@ -6028,3 +6028,473 @@ function minCropSteps(overflow: number, chunkSizes: number[]): number {
 
 ---
 
+### 📅 2026-07-07（Day 15）
+
+---
+
+## 【前端核心八股】JavaScript Proxy 与 Reflect：拦截器与响应式底层
+
+### 核心简述
+
+`Proxy` 在 ES2015 引入，用于**拦截并自定义**对目标对象的基本操作（属性读写、删除、`in`、`hasOwnProperty`、`apply`、`construct` 等）。`Reflect` 提供与 Proxy trap **一一对应**的默认行为方法，是 Proxy handler 的标准实现基座。
+
+**与 `Object.defineProperty` 对比（Vue2 vs Vue3 响应式分水岭）：**
+
+| 维度 | `defineProperty` | `Proxy` |
+|------|------------------|---------|
+| 监听粒度 | 逐属性，需递归遍历 | 对象级，嵌套需配合 `get` 里惰性代理 |
+| 新增/删除属性 | 需 `$set` / `$delete` 补丁 | 原生 `set` / `deleteProperty` trap |
+| 数组索引/length | 需重写变异方法 | `get`/`set` 统一拦截 |
+| 性能 | 初始化成本高 | 惰性代理，首次访问才包装 |
+| 不可代理对象 | 可描述普通对象 | 无法代理 `null`、原始值；部分内置对象受限 |
+
+**13 种 Proxy trap（面试常考 subset）：** `get`、`set`、`has`、`deleteProperty`、`ownKeys`、`apply`（函数）、`construct`（`new`）、`getPrototypeOf`、`setPrototypeOf`、`isExtensible`、`preventExtensions`、`defineProperty`、`getOwnPropertyDescriptor`。
+
+**V8 层视角：** Proxy 由引擎维护 **handler ↔ target** 映射；trap 调用走 **慢路径（Slow Path）**，比直接属性访问多一次 C++ 桥接 + JS 回调，高频热路径不宜裸用 Proxy（React state、immer 等会在编译期或结构共享层做优化）。
+
+### 面试满分作答示例
+
+> **面试官：** 说说 Proxy 和 defineProperty 的区别？Vue3 为什么换 Proxy？
+
+**答：**
+
+`defineProperty` 是 **属性描述符级别** 的劫持：初始化时要递归 `Object.keys` 给每个 key 定义 `get/set`，新增属性监听不到，数组下标和 `length` 也得打补丁。Vue2 的 `$set` 就是补这个洞。
+
+`Proxy` 是 **对象级别** 的代理：我对整个 `target` 包一层 `handler`，用户读写 `proxy.xxx` 时引擎先问 handler 的 `get/set`。新增属性、删除属性、数组 `push` 改 length，都走同一套 trap。Vue3 用 Proxy + `Reflect` 实现响应式，嵌套对象在 `get` 里 **惰性** `return reactive(raw[key])`，不用启动时深递归。
+
+`Reflect` 的价值：一是 API 与 trap 对齐，`Reflect.set(target, key, val, receiver)` 能正确处理原型链 setter 的 `this`；二是操作返回 **boolean**（`Reflect.set` 失败返回 `false` 而非抛错），符合 Proxy 语义。
+
+```typescript
+type ReactiveTarget = Record<string | symbol, unknown>;
+
+function reactive<T extends ReactiveTarget>(target: T): T {
+  const proxyCache = new WeakMap<object, object>();
+
+  const createProxy = (obj: ReactiveTarget): ReactiveTarget => {
+    if (proxyCache.has(obj)) return proxyCache.get(obj)!;
+
+    const proxy = new Proxy(obj, {
+      get(t, key, receiver) {
+        const res = Reflect.get(t, key, receiver);
+        // 惰性深层代理：仅在被访问时包装
+        if (res !== null && typeof res === 'object') {
+          return createProxy(res as ReactiveTarget);
+        }
+        track(t, key); // 依赖收集（示意）
+        return res;
+      },
+      set(t, key, value, receiver) {
+        const old = Reflect.get(t, key, receiver);
+        const ok = Reflect.set(t, key, value, receiver);
+        if (old !== value) trigger(t, key); // 派发更新（示意）
+        return ok;
+      },
+      deleteProperty(t, key) {
+        const had = Object.prototype.hasOwnProperty.call(t, key);
+        const ok = Reflect.deleteProperty(t, key);
+        if (had) trigger(t, key);
+        return ok;
+      },
+    });
+
+    proxyCache.set(obj, proxy);
+    return proxy;
+  };
+
+  return createProxy(target) as T;
+}
+
+// 依赖收集 / 触发 — 面试口述即可，不必展开实现
+function track(_t: object, _k: PropertyKey): void {}
+function trigger(_t: object, _k: PropertyKey): void {}
+```
+
+> **追问：** Proxy 有什么限制？
+
+**答：** 不能代理 **非对象**（原始值要先装箱）；`Proxy` 自身也是对象，不能代理自身防无限递归；部分内置对象（如部分 DOM 节点）行为特殊。性能上 trap 是慢路径，所以 React 没用 Proxy 做状态（用 immutable 结构共享 + `useState` 引用比较），而 Zustand/Valtio 等会用 Proxy 做细粒度订阅。另外 **只读代理** 用 `Object.freeze` + `set` trap 抛错，或直接用 `const` 状态树 + immer `produce`。
+
+> **加分：** `receiver` 参数是什么？
+
+**答：** `get/set` trap 的第四个参数 `receiver` 指向 **代理对象本身**。子对象通过原型继承访问父属性时，若父属性是 accessor，`this` 应绑定到 `receiver` 才能触发子代理的 trap。所以 handler 里应 `Reflect.get(target, key, receiver)` 而不是 `target[key]`，否则 **响应式断链**。
+
+---
+
+## 【Agent 与 AI 前沿】Chain-of-Thought（CoT）与 Tree-of-Thought（ToT）
+
+### 核心概念
+
+**CoT（思维链）**：让 LLM 在给出最终答案前，**显式输出中间推理步骤**，把「直觉跳跃」拆成可审计的推理链。Zero-shot CoT 只需在 prompt 末尾加 *"Let's think step by step"*；Few-shot CoT 则提供带推理过程的示例。
+
+**ToT（思维树）**：把单条线性 CoT 扩展为 **树状搜索**——在关键决策点 **分叉** 多个候选思路，用启发式或 LLM 自评 **打分/剪枝**，必要时 **回溯**，适合规划、谜题、多步工具编排等需要探索解空间的任务。
+
+```mermaid
+flowchart TB
+  subgraph CoT["Chain-of-Thought（线性）"]
+    Q1[问题] --> S1[Step 1 分析]
+    S1 --> S2[Step 2 推导]
+    S2 --> S3[Step 3 结论]
+    S3 --> A1[最终答案]
+  end
+
+  subgraph ToT["Tree-of-Thought（树搜索）"]
+    Q2[问题] --> T1[思路 A]
+    Q2 --> T2[思路 B]
+    Q2 --> T3[思路 C]
+    T1 --> E1{评估打分}
+    T2 --> E1
+    T3 --> E1
+    E1 -->|剪枝低分| X[丢弃]
+    E1 -->|扩展高分| T4[深化 A.1]
+    T4 --> A2[最优路径答案]
+  end
+```
+
+**与 ReAct 的关系：** ReAct 是 **推理 + 行动交替**（Thought → Action → Observation 循环）；CoT 纯文本推理无工具；ToT 在推理层加 **搜索**。生产 Agent 常组合：**ToT 做规划 → ReAct 执行工具 → Reflection 修正**。
+
+### TypeScript 实现骨架
+
+```typescript
+/** CoT：结构化推理链 */
+type CoTStep = {
+  thought: string;
+  evidence?: string;
+};
+
+type CoTResult = {
+  steps: CoTStep[];
+  answer: string;
+};
+
+async function chainOfThought(
+  llm: (prompt: string) => Promise<string>,
+  question: string,
+  maxSteps = 6,
+): Promise<CoTResult> {
+  const system = [
+    '你是严谨推理助手。按 JSON 输出：',
+    '{ "steps": [{ "thought": "...", "evidence": "..." }], "answer": "..." }',
+    '每步 thought 必须承接上一步，禁止跳步。',
+  ].join('\n');
+
+  const raw = await llm(`${system}\n\n问题：${question}\n最多 ${maxSteps} 步。`);
+  return JSON.parse(raw) as CoTResult;
+}
+
+/** ToT：广度优先 + LLM 评分剪枝 */
+type ThoughtNode = {
+  id: string;
+  content: string;
+  score: number;
+  parentId: string | null;
+  depth: number;
+};
+
+type ToTOptions = {
+  branchFactor: number;   // 每层扩展几个候选
+  maxDepth: number;
+  keepTopK: number;       // 每层保留 top-K
+};
+
+async function treeOfThought(
+  llm: (prompt: string) => Promise<string>,
+  question: string,
+  opts: ToTOptions = { branchFactor: 3, maxDepth: 4, keepTopK: 2 },
+): Promise<ThoughtNode[]> {
+  const root: ThoughtNode = {
+    id: 'root',
+    content: question,
+    score: 1,
+    parentId: null,
+    depth: 0,
+  };
+
+  let frontier: ThoughtNode[] = [root];
+
+  for (let d = 0; d < opts.maxDepth; d++) {
+    const expanded: ThoughtNode[] = [];
+
+    for (const node of frontier) {
+      const branchPrompt = [
+        `问题：${question}`,
+        `当前思路（深度 ${node.depth}）：${node.content}`,
+        `请给出 ${opts.branchFactor} 个不同的下一步推理方向，每行一个，不要编号。`,
+      ].join('\n');
+
+      const branches = (await llm(branchPrompt))
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, opts.branchFactor);
+
+      for (const [i, thought] of branches.entries()) {
+        const scorePrompt = `对以下推理步骤打分 0-10（只输出数字）：\n${thought}`;
+        const scoreRaw = await llm(scorePrompt);
+        const score = Math.min(10, Math.max(0, Number.parseFloat(scoreRaw) || 0));
+
+        expanded.push({
+          id: `${node.id}-${d}-${i}`,
+          content: thought,
+          score,
+          parentId: node.id,
+          depth: d + 1,
+        });
+      }
+    }
+
+    frontier = expanded
+      .sort((a, b) => b.score - a.score)
+      .slice(0, opts.keepTopK);
+
+    if (frontier.every((n) => n.score < 3)) break; // 早停剪枝
+  }
+
+  return frontier;
+}
+```
+
+### 工程落地要点（面试加分）
+
+| 场景 | 推荐策略 | 前端职责 |
+|------|----------|----------|
+| 客服 FAQ | Zero-shot CoT 即可 | 流式展示 reasoning 区块（如 DeepSeek R1） |
+| 代码生成 | CoT + 单路径 | Markdown 代码块高亮，推理可折叠 |
+| 多工具编排 | ToT 规划 + ReAct 执行 | 可视化思维树 / 步骤条 |
+| 成本敏感 | Self-Consistency（多 CoT 投票） | 并行请求 + 进度聚合 |
+
+**成本陷阱：** ToT 的 LLM 调用次数 ≈ `O(branchFactor^depth)`，必须设 **maxDepth、keepTopK、早停阈值**。CoT 过长会占 context——推理链可 **摘要压缩** 后再进 Memory。
+
+**与项目关联：** `react-llm-Chat` 对 `deepseek-r1` 单独处理 `reasoning_content` 流式字段，UI 用 `<details>` 折叠「推理过程」——这就是 **CoT 可视化** 的产品化形态。
+
+---
+
+## 【AI 智能对话项目·面试深挖】文档附件解析、Token 预算与展示/模型双轨存储
+
+### ① 面试官连环陷阱
+
+1. **「用户上传 80 页 PDF，你怎么塞进 GPT context？」** —— 考察是否只会 `file.text()` 硬塞。
+2. **「界面上用户明明传了简历，为什么气泡里只看到一句话？」** —— 考察展示层与模型层是否分离。
+3. **「JSON 附件截断后模型报 parse error，你怎么处理？」** —— 考察结构化截断 vs 暴力 `slice`。
+4. **「三个附件合计 60K tokens，你的分配策略是什么？后上传的会不会被饿死？」** —— 考察多附件预算算法。
+5. **「PDF.js 跑在主线程，上传时页面卡死怎么办？」** —— 考察 Web Worker 与渐进式 UX。
+6. **「DOCX 里嵌了宏/外部实体，XXE 风险你怎么防？」** —— 考察解析安全边界。
+
+### ② 核心破题方案
+
+**项目真实架构（三层管线）：**
+
+```
+用户选文件 → documentDeepParse（DOCX/PDF 纯文本抽取）
+          → attachmentContentFit（按扩展名 + token 预算智能截断）
+          → userMessagePayload（存储/展示/模型三态分离）
+          → contextChatCrop（整段对话再裁剪）→ API
+```
+
+**1. 解析层 `documentDeepParse.ts`**
+
+- **DOCX**：`JSZip` 解压 OOXML → `DOMParser` 解析 `word/document.xml` → 按 `w:p` 段落提取，**不执行宏、不渲染 HTML**，天然规避 XSS/XXE 执行面。
+- **PDF**：动态 `import('pdfjs-dist')` + **Web Worker**（`GlobalWorkerOptions.workerSrc`）逐页 `getTextContent`，`denoisePdfText` 去连字符断行、零宽字符。
+
+**2. 预算层 `attachmentContentFit.ts`**
+
+- 总预算 `ATTACHMENTS_MAX_TOTAL_TOKENS = 50_000`，用 `estimateTokens` 启发式（CJK/英文分词）——浏览器端 **不加载 tiktoken wasm**，避免依赖失败。
+- **按扩展名策略分叉**：
+  - `.json`：`JSON.parse` → 二分保留 **完整数组元素 / 对象键值对**，保证截断后仍合法 JSON。
+  - `.csv`：按 **完整行** 二分保留，不砍半行。
+  - `.md/.txt/.docx/.pdf`：优先 **段落边界** `\n\n` 截断，其次换行、空格。
+- **多附件 FIFO**：`fitMultipleAttachmentsToBudget` 按添加顺序占预算，后续附件用 `remaining`，耗尽则占位符 `[未纳入上下文…]`。
+
+**3. 双轨存储 `userMessagePayload.ts`**
+
+- DB 存 **带前缀的 JSON 信封**：`__CGPT_USER_FILE_V1__` + `{ v:2, files:[...], userText }`。
+- **展示**：`parseUserMessageForDisplay` 只渲染 `userText` + 附件文件名 chip（`MessageList` 里 `FiPaperclip`）。
+- **模型**：`userMessageToModelContent` 展开为 `【附件 N：name】\ncontent` + `用户的说明：xxx`。
+- API route `mapMessagesForApi` 在 `role === 'user'` 时调用展开函数——**裁剪发生在展开之后**（`cropChatMessagesForApi`）。
+
+```typescript
+// 关键链路（简化）
+const stored = buildUserMessageWithFiles({ files, userText }); // → DB
+const display = parseUserMessageForDisplay(stored);             // → UI 仅 userText
+const modelInput = userMessageToModelContent(stored);           // → LLM 全文
+```
+
+**4. 性能与安全加固（面试加分）**
+
+| 痛点 | 方案 |
+|------|------|
+| 大 PDF 阻塞主线程 | Worker 内 pdfjs 解析 + 前端 `requestIdleCallback` 分批 |
+| 解析中无反馈 | 进度条 + 可取消 `AbortController` |
+| 恶意 DOCX | 仅解析 XML 文本节点，禁止 `oleObject`/外部 DTD |
+| 超大附件占满窗口 | 附件预算与对话 `cropChatMessagesForApi` **两级裁剪**，dev 日志 `[api/chat] 智能裁剪` |
+| 用户不知道被截断 | `AttachmentFitResult.truncated` → Toast 提示「附件已智能截断」 |
+
+### ③ 满分话术
+
+> **面试官：** 你们附件怎么进模型的？界面为什么看不到全文？
+
+**答：**
+
+我们做了 **展示/模型双轨**。用户上传后，前端用 `parseDocxParagraphs` 或 `parsePdfExtractAndDenoise` 抽纯文本，再经 `fitAttachmentContent` 按文件类型压到 token 预算内——JSON 用二分保留完整元素，CSV 保留完整行，散文类优先段落边界截，避免模型拿到半拉子 JSON。
+
+存库时不是裸文本，而是 `__CGPT_USER_FILE_V1__` 前缀 + JSON 信封，里面 `files[]` 和 `userText` 分开。`MessageList` 调 `parseUserMessageForDisplay`，气泡只显示用户输入和附件文件名；真正请求时 `userMessageToModelContent` 展开成「以下是用户上传的 N 个附件…」。这样 **UI 不爆、DB 可追溯、模型拿全文（在预算内）**。
+
+多附件用 FIFO 分配 50K token 总预算，靠前的优先占满。若合计仍超模型窗口，服务端 `cropChatMessagesForApi` 从尾部保留最近对话，system prompt 优先，单条过长则二分截尾部——和附件裁剪是 **两级漏斗**。
+
+> **追问：** JSON 截断怎么保证合法？
+
+**答：** 先 `JSON.parse`，对数组/对象用 **二分搜索保留多少个完整元素/键**，`JSON.stringify` 后再拼 `[已截断：JSON 数组保留 k/n 项]` 注释。解析失败才降级为文本边界截断。这比 `content.slice(0, N)` 强在模型侧仍能 `JSON.parse` 做结构化理解。
+
+---
+
+## 【秋招必考手撕题】asyncPool — 并发控制的 Promise 调度器
+
+> 今日为 **前端 API 日**（Day 15，奇数日）。`asyncPool` 是大厂高频手撕：在 **限制最大并发数** 的前提下执行一批异步任务，等价于「带背压的 Promise 批处理」，Agent 多工具并行、批量上传、接口限流都会用到。
+
+### 题目
+
+实现 `asyncPool`，接收并发上限 `poolLimit`、任务数组 `tasks`（每项为返回 Promise 的函数），返回所有任务结果的 Promise 数组（**顺序与 tasks 一致**）。
+
+```typescript
+type Task<T> = () => Promise<T>;
+
+async function asyncPool<T>(
+  poolLimit: number,
+  tasks: Task<T>[],
+): Promise<T[]>;
+```
+
+### 思路
+
+- 维护 **运行中计数** `running` 和 **结果数组** `results[index]`。
+- 用 **工作泵（pump）**：每当 `running < poolLimit` 且还有未调度任务，取下一个 task 执行；完成时 `running--` 并递归 pump。
+- 用 `Promise` + 计数归零作为 **全部完成** 信号（或用 `Promise.all` 包每个 task 的 wrapper）。
+
+### 完整实现（TypeScript）
+
+```typescript
+type Task<T> = () => Promise<T>;
+
+async function asyncPool<T>(
+  poolLimit: number,
+  tasks: Task<T>[],
+): Promise<T[]> {
+  if (poolLimit <= 0) throw new RangeError('poolLimit must be positive');
+  if (tasks.length === 0) return [];
+
+  const results: T[] = new Array(tasks.length);
+  let nextIndex = 0;
+  let running = 0;
+
+  return new Promise<T[]>((resolve, reject) => {
+    const pump = (): void => {
+      // 所有任务已调度且全部完成
+      if (nextIndex >= tasks.length && running === 0) {
+        resolve(results);
+        return;
+      }
+
+      while (running < poolLimit && nextIndex < tasks.length) {
+        const current = nextIndex++;
+        running++;
+
+        Promise.resolve()
+          .then(() => tasks[current]!())
+          .then((value) => {
+            results[current] = value;
+          })
+          .catch(reject) // 任一失败立即 reject（可按需改为 collectErrors）
+          .finally(() => {
+            running--;
+            pump();
+          });
+      }
+    };
+
+    pump();
+  });
+}
+
+/** 变体：失败不中断，返回 settled 结果 */
+async function asyncPoolSettled<T>(
+  poolLimit: number,
+  tasks: Task<T>[],
+): Promise<PromiseSettledResult<T>[]> {
+  const wrapped = tasks.map(
+    (task) => (): Promise<T> =>
+      task().catch((err: unknown) => {
+        throw err;
+      }),
+  );
+  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
+  let nextIndex = 0;
+  let running = 0;
+
+  return new Promise((resolve) => {
+    const pump = (): void => {
+      if (nextIndex >= tasks.length && running === 0) {
+        resolve(results);
+        return;
+      }
+      while (running < poolLimit && nextIndex < tasks.length) {
+        const current = nextIndex++;
+        running++;
+        tasks[current]!()
+          .then(
+            (value) => {
+              results[current] = { status: 'fulfilled', value };
+            },
+            (reason: unknown) => {
+              results[current] = { status: 'rejected', reason };
+            },
+          )
+          .finally(() => {
+            running--;
+            pump();
+          });
+      }
+    };
+    pump();
+  });
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| `poolLimit <= 0` | 抛 `RangeError` |
+| `tasks` 为空 | 直接 `return []` |
+| `poolLimit > tasks.length` | 等价于全并发，逻辑仍正确 |
+| 某 task 抛错 | 默认 **fast-fail** `reject`；生产可用 `allSettled` 变体 |
+| task 返回非 Promise | 用 `Promise.resolve().then(() => task())` 归一化 |
+| 保持结果顺序 | 用 `results[current] = value` 按索引写入，非 `push` |
+
+### 时空复杂度
+
+- **时间**：O(n) 次任务调度，总耗时取决于最慢任务与并发度；墙钟时间 ≈ `ceil(n / poolLimit) * avg(task)`。
+- **空间**：O(n) 存结果 + O(poolLimit) 运行栈深度。
+
+### 与 AI 对话项目的关联
+
+```typescript
+/** 场景：用户一次选 5 个 PDF，限制同时解析 2 个，避免 pdfjs 撑爆主线程 */
+async function parseAttachmentsLimited(files: File[]): Promise<string[]> {
+  const tasks = files.map(
+    (file) => (): Promise<string> =>
+      file.name.endsWith('.pdf')
+        ? parsePdfExtractAndDenoise(file)
+        : parseDocxParagraphs(file),
+  );
+  return asyncPool(2, tasks);
+}
+
+/** 场景：Agent 并行调 3 个工具，但 API 限流最多 2 并发 */
+const toolTasks = tools.map(
+  (t) => () => callToolApi(t.name, t.args),
+);
+const outputs = await asyncPool(2, toolTasks);
+```
+
+**口述模板：** 先说 **泵式调度** + `running` 计数；强调 **结果按 index 写** 保序；边界提 `poolLimit` 校验和 fast-fail vs allSettled；最后挂钩项目 **多附件解析限流** 或 **Agent 工具并发**，体现工程sense。
+
+---
+
