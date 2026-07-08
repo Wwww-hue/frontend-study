@@ -6498,3 +6498,501 @@ const outputs = await asyncPool(2, toolTasks);
 
 ---
 
+### 📅 2026-07-08（Day 16）
+
+---
+
+## 【前端核心八股】useSyncExternalStore 与 Concurrent 模式下的 tearing
+
+### 核心简述
+
+React 18 开启 **Concurrent Rendering** 后，渲染可被 **打断、恢复、丢弃**。若组件在 render 阶段直接读取 **外部可变数据源**（`window.innerWidth`、`document.cookie`、Redux store 裸订阅、全局 EventBus），可能出现 **tearing（撕裂）**：同一帧内不同组件读到不同版本的 store 值，UI 不一致。
+
+`useSyncExternalStore`（React 18 正式 API）是官方解法：**在 render 阶段通过 `getSnapshot` 读取快照，用 `subscribe` 注册监听，保证同一 commit 内所有组件读到同一快照**；若检测到快照在 render 中被外部修改，React 会 **同步强制重渲染**（bailout 到同步模式），消除 tearing。
+
+**三参数契约：**
+
+| 参数 | 职责 |
+|------|------|
+| `subscribe(onStoreChange)` | 注册监听，store 变化时调用 `onStoreChange`；返回 unsubscribe |
+| `getSnapshot()` | 返回当前快照；**必须 immutable / 稳定引用**（同值同引用） |
+| `getServerSnapshot?()` | SSR 水合用；服务端与客户端首帧必须一致，避免 hydration mismatch |
+
+**与 `useEffect + useState` 订阅对比：**
+
+```typescript
+// ❌ tearing 风险：render 读 window，concurrent 打断后可能不一致
+function BadWidth() {
+  return <div>{window.innerWidth}</div>;
+}
+
+// ❌ 延迟一拍：首帧旧值，effect 后才更新
+function LaggyWidth() {
+  const [w, setW] = useState(0);
+  useEffect(() => {
+    const onResize = () => setW(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    onResize();
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  return <div>{w}</div>;
+}
+
+// ✅ tearing-safe
+function SafeWidth() {
+  const w = useSyncExternalStore(
+    (cb) => {
+      window.addEventListener('resize', cb);
+      return () => window.removeEventListener('resize', cb);
+    },
+    () => window.innerWidth,
+    () => 1024, // SSR 占位
+  );
+  return <div>{w}</div>;
+}
+```
+
+**底层机制（面试加分）：** `useSyncExternalStore` 在 Fiber render 阶段调用 `getSnapshot`，将快照存入 Fiber memo；`subscribe` 回调触发 `scheduleUpdateOnFiber` 走 **SyncLane**（高优先级同步 lane），确保外部 store 变更不会被低优先级 transition 饿死。若 `getSnapshot()` 每次返回新对象引用（即使值相同），会触发无限重渲染——所以 snapshot 必须 **值相等则引用相等**。
+
+### 面试满分作答示例
+
+> **面试官：** Concurrent 模式下读外部 store 为什么会撕裂？`useSyncExternalStore` 怎么解决的？
+
+**答：**
+
+Concurrent 渲染允许 React **暂停** 当前 render、先去处理更高优先级更新。假设组件 A、B 都在 render 里读同一个外部 store：A 读到 v1 后被打断，期间 store 被改成 v2，B 恢复后读到 v2——同一屏 A 显示 v1、B 显示 v2，就是 tearing。
+
+`useEffect` 订阅是 **commit 之后** 才生效，render 阶段读外部源没有一致性保证。`useSyncExternalStore` 把「读快照」放进 render 契约：每次 render 调 `getSnapshot()` 拿当前值；`subscribe` 保证 store 变时触发更新。关键是 React 会对比 **上次 render 的快照** 与 **本次 getSnapshot**，若 render 过程中 store 被改了，会 **丢弃本次 render 同步重试**，强制所有组件在同一快照下完成渲染。
+
+我们 AI 对话项目里主题 `themeNode` 存在 localStorage，若用 Context 单向流没问题；但如果做 **跨 Tab 主题同步**（`storage` 事件），就应该用 `useSyncExternalStore` 读 `localStorage`，避免 concurrent 下导航栏和消息区主题不一致。SSR 场景必须提供 `getServerSnapshot`，否则水合会 mismatch。
+
+```typescript
+type Theme = 'light' | 'dark';
+
+function subscribeTheme(callback: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === 'themeNode') callback();
+  };
+  window.addEventListener('storage', onStorage);
+  return () => window.removeEventListener('storage', onStorage);
+}
+
+function getThemeSnapshot(): Theme {
+  const raw = localStorage.getItem('themeNode');
+  return raw === 'dark' ? 'dark' : 'light';
+}
+
+function useThemeExternalStore(): Theme {
+  return useSyncExternalStore(
+    subscribeTheme,
+    getThemeSnapshot,
+    () => 'light' as Theme,
+  );
+}
+```
+
+> **追问：** Redux、Zustand 怎么跟这个 API 关联？
+
+**答：**
+
+React-Redux v8+ 内部 `useSelector` 已基于 `useSyncExternalStore` 重写，保证 concurrent 安全。Zustand 的 `useStore` 同样走这个 hook。手写全局状态时，不要 `let globalState` + `useState` 裸订阅，应封装成 `subscribe + getSnapshot` 对。`getSnapshot` 返回 primitive 或 frozen 对象最稳；返回新数组/对象每次都会触发重渲染。
+
+> **追问：** `useSyncExternalStoreWithSelector` 是什么？
+
+**答：** 官方 shim（`use-sync-external-store/shim/with-selector`），在 snapshot 上加 **selector + 浅比较**，只有选中切片变化才触发重渲染，等价于 Redux `useSelector` 的优化层。原理：`getSnapshot` 返回 `selector(fullSnapshot)` 的结果，并用 `Object.is` 比较前后选中值。
+
+---
+
+## 【Agent 与 AI 前沿】Context Engineering：Agent 上下文窗口的工程化治理
+
+### 核心概念
+
+**Context Engineering（上下文工程）** 不是 Prompt Engineering 的同义词——它是对 **整个 Agent 输入上下文的系统化设计、组装、裁剪、缓存与观测**，目标是在有限 token 窗口内，让模型 **看到对的、新的、结构化的** 信息，而不是把一切都塞进 prompt。
+
+典型上下文 **七层漏斗**（由外到内优先级递减）：
+
+```mermaid
+flowchart TD
+  A[System Prompt / 角色与护栏] --> B[Tool Schema / 可用工具声明]
+  B --> C[Retrieved Docs / RAG 检索片段]
+  C --> D[Memory / 长期记忆摘要]
+  D --> E[Chat History / 多轮对话]
+  E --> F[Current User Input / 本轮输入]
+  F --> G[Attachments / 多模态或文件正文]
+  H[Token Budget Controller] -.->|裁剪/截断/摘要| A
+  H -.-> C
+  H -.-> E
+  H -.-> G
+```
+
+**与 RAG / Memory 的分工：**
+
+| 模块 | 解决什么 | 典型手段 |
+|------|----------|----------|
+| RAG | 知识不在权重里 | Embedding 检索 + rerank + 引用溯源 |
+| Memory | 跨会话个性化 | 向量库 + 滚动摘要 + 实体图谱 |
+| Context Engineering | **窗口内怎么摆** | 预算分配、消息重排、结构化信封、缓存 |
+
+### TypeScript 示例：可观测的上下文组装器
+
+```typescript
+type Role = 'system' | 'user' | 'assistant' | 'tool';
+
+interface ContextBlock {
+  id: string;
+  role: Role;
+  content: string;
+  priority: number; // 越大越难裁
+  estimatedTokens: number;
+  source: 'system' | 'rag' | 'memory' | 'history' | 'user' | 'attachment';
+}
+
+interface AssembleOptions {
+  modelLimit: number;
+  reserveOutput: number;
+  blocks: ContextBlock[];
+}
+
+interface AssembleResult {
+  messages: Array<{ role: Role; content: string }>;
+  dropped: string[];
+  totalTokens: number;
+}
+
+function assembleContext(opts: AssembleOptions): AssembleResult {
+  const budget = Math.max(1024, opts.modelLimit - opts.reserveOutput);
+  const sorted = [...opts.blocks].sort((a, b) => b.priority - a.priority);
+  const kept: ContextBlock[] = [];
+  const dropped: string[] = [];
+  let used = 0;
+
+  for (const block of sorted) {
+    if (used + block.estimatedTokens <= budget) {
+      kept.push(block);
+      used += block.estimatedTokens;
+    } else {
+      dropped.push(block.id);
+    }
+  }
+
+  // 输出顺序：system → history → user（不按 priority 排序展示）
+  const order: Role[] = ['system', 'assistant', 'user', 'tool'];
+  const messages = kept
+    .sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role))
+    .map((b) => ({ role: b.role, content: b.content }));
+
+  return { messages, dropped, totalTokens: used };
+}
+
+/** Agent 侧：把 Tool 结果以结构化块回填，避免 JSON 泥团 */
+function toolResultBlock(toolName: string, payload: unknown): ContextBlock {
+  return {
+    id: `tool:${toolName}:${Date.now()}`,
+    role: 'tool',
+    content: JSON.stringify({ tool: toolName, result: payload }),
+    priority: 60,
+    estimatedTokens: Math.ceil(JSON.stringify(payload).length / 4),
+    source: 'history',
+  };
+}
+```
+
+**大厂实践要点：**
+
+1. **预算前置**：在调用 LLM 前就算 token（启发式或 tiktoken），不要等 413 报错。
+2. **可逆裁剪**：截断时保留 `[已省略 N 字]` 标记 + 原文 hash，便于审计与重放。
+3. **Prompt Cache 友好**：把 **不变的 system + tool schema** 放前缀，利用 Anthropic/OpenAI 的 prefix caching 降本。
+4. **观测**：每次请求记录 `dropped_blocks`、`total_tokens`、`crop_ratio`，接入 Langfuse / 自研 trace。
+
+### 面试话术
+
+> **面试官：** 你们 Agent 上下文怎么管理？和 RAG 什么关系？
+
+**答：**
+
+我们把 **Context Engineering** 当成独立一层：RAG 负责「从知识库捞什么」，Memory 负责「用户长期画像」，Context Engineering 负责「捞回来之后 **怎么塞进窗口**」。
+
+具体做法是 priority 分层：system prompt 和 tool schema 最高优先级，当前 user input 次之，RAG 片段再次，历史对话从尾部向前保留，附件正文独立预算。超限时不是简单 `slice`，而是 **按块丢弃 + 开发环境打 trace**，知道裁了哪几段。
+
+项目里 `cropChatMessagesForApi` 就是服务端 Context Engineering 的 MVP：system 优先、尾部保留最近轮次、单条过长二分截尾部。前端附件还有 `fitMultipleAttachmentsToBudget` FIFO 分配，和对话裁剪形成 **两级漏斗**。若上 Agent，我会在 tool result 回填时也走同一套 `assembleContext`，保证多轮工具调用不撑爆窗口。
+
+---
+
+## 【AI 智能对话项目·面试深挖】发送链路的 stale closure、流中断与重新生成一致性
+
+### ① 面试官连环陷阱
+
+1. **「用户连点两次发送，模型收到几条消息？」** —— 考 `messageList` 快照是否过期。
+2. **「流式生成到一半点停止，DB 和 UI 各是什么状态？」** —— 考 `AbortController` + Prisma `finally` 持久化。
+3. **「停止后点重新生成，为什么有时删库失败还能继续？」** —— 考临时消息未落库的边界。
+4. **「切换会话时旧流的 chunk 还会写入新会话吗？」** —— 考 `stopRef` + `chatIdRef` 竞态。
+5. **「`send()` 里 `messageList.concat([message])` 安全吗？」** —— 考 React 闭包陷阱，连环追问如何修。
+
+### ② 核心破题方案
+
+**1. stale closure：`messageList` 快照过期**
+
+`ChatInput.send()` 在 dispatch `ADD_MESSAGE` 后，用 **闭包里的旧 `messageList`** 拼请求体：
+
+```typescript
+// ChatInput.tsx — 潜在 stale closure
+dispatch({ type: ActionType.ADD_MESSAGE, message });
+const messages = messageList.concat([message]); // ← messageList 可能是上一轮 render 的快照
+doSend(messages);
+```
+
+快速连发时，第二次 `send` 的 `messageList` 可能 **不包含** 第一次已 dispatch 的用户消息，导致发给后端的 history **缺条**，模型看到上下文断裂。
+
+**修法（三选一，面试说清 trade-off）：**
+
+```typescript
+/** 方案 A：functional update 拿最新列表（推荐口述） */
+function sendWithLatest(content: string) {
+  dispatch({ type: ActionType.ADD_MESSAGE, message: userMsg });
+  // reducer 同步执行，可从 ref 维护镜像
+  messageListRef.current = messageListRef.current.concat(userMsg);
+  doSend(messageListRef.current);
+}
+
+/** 方案 B：doSend 只收「新增 user message」，在 doSend 内从 ref 读全量 */
+/** 方案 C：请求体由服务端按 chatId 从 DB 拉 history，前端只传 delta（最稳） */
+```
+
+**2. 流中断：`stopRef` + `AbortController` 双保险**
+
+```typescript
+// 停止按钮
+onClick={() => (stopRef.current = true)}
+
+// 读流循环内
+if (stopRef.current) {
+  aborted = true;
+  controller.abort();
+  break;
+}
+```
+
+`stopRef` 是 **同步标志**（不等 React 重渲染），`AbortController` 切断 **TCP/fetch**。`finally` 里若 `aborted && !content` 则 `REMOVE_MESSAGE` 删掉空 assistant 占位，避免 UI 留空泡；服务端 `finally` 仅在 `assistantReply` 非空时 `prisma.message.create`——**中断且无内容不落库**，前后端一致。
+
+**3. 切换会话竞态**
+
+```typescript
+useEffect(() => {
+  if (chatIdRef.current === selectedChat?.id) return;
+  chatIdRef.current = selectedChat?.id || '';
+  stopRef.current = true; // 切会话立即打断旧流
+}, [selectedChat]);
+```
+
+`chatIdRef` 在流式过程中由响应头 `X-Chat-Id` 更新；切走会话时置 `stopRef`，防止旧流 chunk 继续 `UPDATE_MESSAGE` 污染新会话。
+
+**4. 重新生成 `resend()` 的幂等设计**
+
+```typescript
+async function resend() {
+  const messages = [...messageList];
+  if (messages.at(-1)?.role !== 'assistant') return;
+
+  const result = await deleteMessage(messages.at(-1)!.id);
+  if (!result) {
+    console.warn('删除历史助手消息失败，按本地状态继续重发');
+  }
+  dispatch({ type: ActionType.REMOVE_MESSAGE, message: messages.at(-1)! });
+  messages.pop();
+  doSend(messages);
+}
+```
+
+临时 assistant `id` 是前端 `uuid`，服务端 `message.create` 在流 **结束后** 才执行——中断的回复 **从未入库**，`deleteMessage` 404 是预期行为；本地仍移除并 `doSend`，保证 **重新生成可用**。
+
+**5. 数据一致性时间线（白板图口述）**
+
+```
+用户点发送 → 前端 ADD user（本地 uuid）
+           → POST /api/chat（带 messageId upsert user）
+           → 创建 temp assistant + streamingId
+           → 每个 chunk UPDATE_MESSAGE（仅内存）
+流结束     → 服务端 finally prisma.message.create assistant
+中断       → 前端 REMOVE 空 assistant；服务端无 create
+重新生成   → 删库 assistant（可能失败）→ 本地 pop → 重发 history
+```
+
+### ③ 满分话术
+
+> **面试官：** 你们怎么保证流式对话状态一致？
+
+**答：**
+
+我们拆成 **四条不变量**：① 用户消息用 `messageId` upsert，发出去就一定落库；② assistant 临时 id 先上屏，**只有流正常结束** 服务端才 `create`，中断且无内容则前后端都不留记录；③ 停止用 `stopRef` 同步打断 + `AbortController` 断连接，不依赖 React 渲染周期；④ 切会话 `useEffect` 里立刻 `stopRef = true`，防止旧流写入新会话。
+
+连发场景我重点排查过 `messageList` 闭包：`send` 里如果直接 `messageList.concat`，快速连点会丢历史。修法是用 `ref` 镜像最新消息列表，或让服务端按 `chatId` 拉 DB history，前端只传本轮 user delta——后者更适合生产。
+
+重新生成时，临时 assistant 可能根本没入库，`deleteMessage` 失败我们会 warn 但 **继续本地 pop 并重发**，因为幂等的关键是「后端 history 与前端展示一致」，不是「删除 API 必须 200」。
+
+---
+
+## 【秋招必考手撕题】LeetCode 102 · 二叉树的层序遍历（BFS）
+
+> 今日为 **算法日**（Day 16，偶数日）。层序遍历是二叉树 BFS 模板题，大厂常作为「树 → 图」思维跳板，也是 **多叉对话树、文件目录树扁平化** 的原型。
+
+### 题目
+
+给你二叉树的根节点 `root`，返回其节点值的 **层序遍历**（即逐层从左到右访问）。
+
+```typescript
+interface TreeNode {
+  val: number;
+  left: TreeNode | null;
+  right: TreeNode | null;
+}
+
+function levelOrder(root: TreeNode | null): number[][];
+```
+
+### 思路
+
+- 用队列维护 **当前层节点**；每层循环 `size = queue.length`，只处理这么多节点，保证 **分层**。
+- 每个节点出队时把值记入 `level`，子节点入队留给下一层。
+- `root === null` 返回 `[]`。
+
+### 完整实现（TypeScript）
+
+```typescript
+interface TreeNode {
+  val: number;
+  left: TreeNode | null;
+  right: TreeNode | null;
+}
+
+function levelOrder(root: TreeNode | null): number[][] {
+  if (!root) return [];
+
+  const result: number[][] = [];
+  const queue: TreeNode[] = [root];
+
+  while (queue.length > 0) {
+    const levelSize = queue.length;
+    const level: number[] = [];
+
+    for (let i = 0; i < levelSize; i++) {
+      const node = queue.shift()!;
+      level.push(node.val);
+      if (node.left) queue.push(node.left);
+      if (node.right) queue.push(node.right);
+    }
+
+    result.push(level);
+  }
+
+  return result;
+}
+
+/** 变种：返回自底向上 */
+function levelOrderBottom(root: TreeNode | null): number[][] {
+  const topDown = levelOrder(root);
+  return topDown.reverse();
+}
+
+/** 变种：锯齿形层序（LeetCode 103） */
+function zigzagLevelOrder(root: TreeNode | null): number[][] {
+  if (!root) return [];
+  const result: number[][] = [];
+  const queue: TreeNode[] = [root];
+  let leftToRight = true;
+
+  while (queue.length > 0) {
+    const levelSize = queue.length;
+    const level: number[] = [];
+
+    for (let i = 0; i < levelSize; i++) {
+      const node = queue.shift()!;
+      if (leftToRight) {
+        level.push(node.val);
+      } else {
+        level.unshift(node.val);
+      }
+      if (node.left) queue.push(node.left);
+      if (node.right) queue.push(node.right);
+    }
+
+    result.push(level);
+    leftToRight = !leftToRight;
+  }
+
+  return result;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| `root === null` | 返回 `[]` |
+| 单节点 | 返回 `[[root.val]]` |
+| 只有左子树 / 右子树 | BFS 自然处理，未访问侧为空 |
+| 节点值 `0` 或负数 | 不影响结构，照常入队 |
+| `queue.shift()` 复杂度 | 数组 shift 为 O(n)；面试可提 **头指针索引** 或 **双端队列** 优化到均摊 O(1) |
+
+```typescript
+// 均摊 O(1) 出队：头指针版
+function levelOrderOptimized(root: TreeNode | null): number[][] {
+  if (!root) return [];
+  const result: number[][] = [];
+  const queue: TreeNode[] = [root];
+  let head = 0;
+
+  while (head < queue.length) {
+    const levelSize = queue.length - head;
+    const level: number[] = [];
+
+    for (let i = 0; i < levelSize; i++) {
+      const node = queue[head++]!;
+      level.push(node.val);
+      if (node.left) queue.push(node.left);
+      if (node.right) queue.push(node.right);
+    }
+
+    result.push(level);
+  }
+
+  return result;
+}
+```
+
+### 时空复杂度
+
+- **时间**：O(n)，每个节点入队、出队各一次。
+- **空间**：O(n)，最坏满二叉树最后一层约 n/2 个节点在队列中。
+
+### 与 AI 对话项目的关联
+
+```typescript
+/** 把「会话 → 消息树（分支编辑版）」按层展平，用于多级 Agent 审批 UI */
+interface DialogNode {
+  id: string;
+  children: DialogNode[];
+}
+
+function flattenByLevel(root: DialogNode): DialogNode[][] {
+  if (!root) return [];
+  const result: DialogNode[][] = [];
+  const queue: DialogNode[] = [root];
+
+  while (queue.length > 0) {
+    const size = queue.length;
+    const level: DialogNode[] = [];
+    for (let i = 0; i < size; i++) {
+      const node = queue.shift()!;
+      level.push(node);
+      queue.push(...node.children);
+    }
+    result.push(level);
+  }
+  return result;
+}
+```
+
+**口述模板：** 先说 BFS 队列 + **按层计数 `levelSize`** 是分层的核心；强调 `shift` 的 O(n) 可优化；边界提空树；变种提锯齿序；最后挂钩 **对话分支树按层渲染** 或 **Agent 多步计划的分层展示**。
+
+---
+
