@@ -6996,3 +6996,495 @@ function flattenByLevel(root: DialogNode): DialogNode[][] {
 
 ---
 
+### 📅 2026-07-09（Day 17）
+
+---
+
+## 【前端核心八股】V8 垃圾回收：分代收集、Write Barrier 与前端内存治理
+
+### 核心简述
+
+JavaScript 是 **自动内存管理** 语言，V8 的 GC 目标是：**在单线程主线程上尽量少停顿（Low Pause）**，同时控制堆内存上限。核心策略是 **分代假说（Generational Hypothesis）**：大多数对象朝生夕死，少数对象长期存活。
+
+**两代堆结构：**
+
+| 区域 | 别名 | 算法 | 特点 |
+|------|------|------|------|
+| **新生代（New Space）** | Semi-Space | Scavenge（Cheney 复制算法） | 1~8 MB，分为 From/To 两块；存活对象复制到 To，清空 From；**极快、频繁** |
+| **老生代（Old Space）** | Old Generation | Mark-Sweep + Mark-Compact | 大对象、晋升对象；标记清除后可能碎片化，触发压缩 |
+
+**对象晋升（Promotion）：** 新生代对象经历 **两次 Scavenge 仍存活** → 晋升到老生代。大对象（超过 `kMaxRegularHeapObjectSize`，约数百 KB）**直接进老生代**。
+
+**Write Barrier（写屏障）—— 面试杀手锏：**
+
+新生代 Scavenge 时，若老生代对象引用了新生代对象（跨代引用），仅靠 From/To 扫描会 **漏标存活**。V8 用 **Remembered Set（记忆集）** 记录「老生代 → 新生代」的引用边；每次老生代对象字段写入时，**Write Barrier** 拦截并记录该引用，Scavenge 时一并扫描。
+
+```typescript
+// 概念模型（非 V8 源码，帮助口述）
+class OldObject {
+  youngRef: YoungObject | null = null;
+  setYoungRef(obj: YoungObject) {
+    this.youngRef = obj;
+    // Write Barrier：通知 GC「老生代 → 新生代」边出现
+    gc.rememberedSet.add(this, 'youngRef');
+  }
+}
+```
+
+**三色标记（老生代 Mark-Sweep 简化版）：**
+
+- **白**：未访问
+- **灰**：已访问，子节点未扫完
+- **黑**：已访问，子节点已扫完
+
+并发标记期间若用户代码修改引用，需 **Incremental Marking + Write Barrier** 防止「黑对象直接指向白对象」导致漏标。
+
+**Incremental GC / Concurrent GC：** V8 将标记工作切片穿插在 JS 执行间隙，减少 **Stop-The-World** 长暂停；但 **Compaction（压缩）** 阶段仍可能触发较长停顿——AI 对话页流式 append 时若同时触发 Major GC，会出现肉眼卡顿。
+
+**前端工程中的内存泄漏高发区（结合 AI Chat）：**
+
+| 场景 | 泄漏模式 | 治理 |
+|------|----------|------|
+| SSE 流未关闭 | `ReadableStream` reader、`AbortController` 未释放 | `finally` 里 `reader.cancel()` + 清 `streamingId` |
+| 闭包持有大数组 | `messageList` 被定时器/全局回调引用 | 切会话时断开订阅；长列表虚拟化减少 DOM，但 **JS 堆仍全量** |
+| `addEventListener` 未移除 | scroll/resize 监听残留 | `useEffect` cleanup |
+| 第三方库缓存 | `SyntaxHighlighter` 样式对象、Markdown AST 缓存 | `memo` + 稳定 props；流结束后再完整高亮 |
+| `WeakMap` 误用 | 把应持久化的 key 放进 WeakMap 导致意外回收 | 会话元数据用强引用 Map；DOM 节点关联用 WeakMap |
+
+**与 React 的关系：** React Fiber 树、Hook 链表、更新队列都是堆对象；频繁 `dispatch(UPDATE_MESSAGE)` 在新生代快速分配短生命周期字符串，Scavenge 频繁但便宜。真正危险的是 **闭包长期持有整个 `messageList` 快照**（stale closure）导致老生代无法回收。
+
+### 面试满分作答示例
+
+> **面试官：** 讲讲 V8 垃圾回收，以及你在前端项目里怎么排查内存问题？
+
+**答：**
+
+V8 用 **分代收集**：新生代 Scavenge 复制算法处理短命对象，老生代 Mark-Sweep/Mark-Compact 处理长命对象。跨代引用靠 **Write Barrier + Remembered Set**，否则 Scavenge 会漏标。
+
+我在 AI 对话项目里重点关注三类问题：① **SSE 流生命周期**——`AbortController`、`reader` 必须在 `finally` 释放，否则连接和闭包常驻老生代；② **消息列表全量在内存**——虚拟滚动只减 DOM，不减 JS 堆，超长会话要考虑分页拉历史或 IndexedDB 归档；③ **DevTools Memory 快照**——对比「发送 100 轮前后」的 Detached DOM 和 `(string)` 增长，定位未卸载的 listener 或全局缓存。
+
+性能上，流式 append 会高频分配字符串，新生代 GC 是常态；若 Major GC 与 Markdown 全量 parse 撞车，我会用 `startTransition` 降低 reconcile 优先级，并把 SyntaxHighlighter 推迟到流结束后渲染，减少主线程长任务叠加 GC 停顿的体感卡顿。
+
+---
+
+## 【Agent 与 AI 前沿】Human-in-the-Loop（HITL）：人在回路的 Agent 安全与质量架构
+
+### 核心简述
+
+纯自主 Agent 在 **高风险操作**（发邮件、改数据库、转账、对外 API）上不可接受「一次失误不可逆」。**Human-in-the-Loop** 把人类审批嵌入 Agent 执行环，在 **自治性** 与 **可控性** 之间取平衡——大厂生产级 Agent 的标配，不是「降级方案」。
+
+**三种介入深度：**
+
+| 模式 | 触发点 | 适用 |
+|------|--------|------|
+| **Approve-before-execute** | Tool 调用前暂停，等人点批准 | 写操作、资金、权限变更 |
+| **Review-after-draft** | 先生成草稿，人编辑后发出 | 客服回复、代码 PR 描述 |
+| **Interrupt-on-confidence** | 模型自评置信度 < 阈值时升级人工 | 医疗/法律、低置信 RAG 答案 |
+
+### Mermaid 工作流
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant O as Orchestrator
+  participant L as LLM
+  participant T as Tool
+  participant H as Human Reviewer
+
+  U->>O: 任务请求
+  O->>L: Plan + Tool Call 提案
+  L-->>O: tool_call: send_email(...)
+  O->>O: 风险评估 → 需 HITL
+  O-->>H: 审批卡片（参数预览 + diff）
+  alt 批准
+    H->>O: approve
+    O->>T: 执行 send_email
+    T-->>O: result
+    O-->>U: 完成 + 审计日志
+  else 拒绝/修改
+    H->>O: reject 或 edit args
+    O->>L: 带反馈重规划
+  end
+```
+
+### TypeScript 实现骨架
+
+```typescript
+type RiskLevel = 'low' | 'medium' | 'high';
+
+interface ToolCallProposal {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  risk: RiskLevel;
+  rationale: string;
+}
+
+type ReviewDecision =
+  | { type: 'approve' }
+  | { type: 'reject'; reason: string }
+  | { type: 'edit'; patchedArgs: Record<string, unknown> };
+
+interface HumanReviewPort {
+  requestReview(proposal: ToolCallProposal): Promise<ReviewDecision>;
+}
+
+/** 工具元数据：声明风险，供 Orchestrator 路由 */
+const TOOL_REGISTRY: Record<
+  string,
+  { risk: RiskLevel; requiresHitl?: boolean }
+> = {
+  search_docs: { risk: 'low' },
+  query_database: { risk: 'medium' },
+  send_email: { risk: 'high', requiresHitl: true },
+  delete_user: { risk: 'high', requiresHitl: true },
+};
+
+class HitlOrchestrator {
+  constructor(private readonly reviewer: HumanReviewPort) {}
+
+  async executeToolCall(proposal: ToolCallProposal): Promise<unknown> {
+    const meta = TOOL_REGISTRY[proposal.name];
+    const needsHitl =
+      meta?.requiresHitl ||
+      meta?.risk === 'high' ||
+      proposal.risk === 'high';
+
+    let finalArgs = proposal.args;
+
+    if (needsHitl) {
+      const decision = await this.reviewer.requestReview(proposal);
+      if (decision.type === 'reject') {
+        throw new Error(`HITL rejected: ${decision.reason}`);
+      }
+      if (decision.type === 'edit') {
+        finalArgs = decision.patchedArgs;
+      }
+    }
+
+    return invokeTool(proposal.name, finalArgs);
+  }
+}
+
+/** 前端审批 UI：SSE 推送待办，避免轮询 */
+function subscribeApprovalQueue(
+  onProposal: (p: ToolCallProposal) => void,
+): () => void {
+  const es = new EventSource('/api/agent/approvals/stream');
+  es.onmessage = (e) => {
+    onProposal(JSON.parse(e.data) as ToolCallProposal);
+  };
+  return () => es.close();
+}
+```
+
+### 与 AI 对话项目的映射
+
+你的 Chat 项目里已有 **「停止生成」「重新生成」**——这是 **用户侧 HITL 的最轻量形态**：人在模型输出过程中可随时打断。若扩展 Agent 能力（自动调 API、发消息），应复用同一套 **`stopRef` + 审批卡片** 模式：Tool 提案先渲染为可编辑卡片，用户确认后再 `doSend`。
+
+**审计三件套（大厂必问）：** `proposal_id`、审批人、执行前后 diff——写入不可变日志（WORM / append-only），满足合规追溯。
+
+---
+
+## 【AI 智能对话项目·面试深挖】NDJSON 半包粘包、双 SSE 并行与首条消息标题生成竞态
+
+### ① 面试官连环提问陷阱
+
+> **Q1：** deepseek-r1 返回 NDJSON，TCP 一次 `read()` 可能截断 JSON 行中间，你们怎么保证不丢字符？
+
+> **Q2：** 新对话首条消息时，主流式（回答用户）和 `updateChatTitle`（再开一条 SSE 生成标题）**并行**，会不会抢同一个 `streamingId`、AbortController 或模型配额？
+
+> **Q3：** 标题流和主流都是 `fetch('/api/chat')`，前端如何区分响应头？误把标题流当正文解析会怎样？
+
+> **Q4：** `send()` 里 `messageList.concat([message])` 快速连发会不会丢消息？和 NDJSON 解析有关系吗？
+
+> **Q5（终极陷阱）：** 用户切走新会话时 `stopRef.current = true`，正在跑的 **标题流** 会不会把旧会话标题写到新会话上？
+
+### ② 核心破题方案（结合 `ChatInput.tsx` + `route.ts`）
+
+**1. NDJSON 半包粘包：行缓冲状态机**
+
+```typescript
+// ChatInput.tsx — doSend 内 isR1 分支
+let ndjsonBuffer = '';
+
+while (!done) {
+  const chunk = decoder.decode(result.value, { stream: !result.done });
+  ndjsonBuffer += chunk;
+  const lines = ndjsonBuffer.split('\n');
+  ndjsonBuffer = lines.pop() ?? ''; // 最后一行可能不完整，留到下次
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed) as { r?: string; c?: string };
+      if (obj.r) reasoningContent += obj.r;
+      if (obj.c) content += obj.c;
+    } catch {
+      /* 非完整 JSON 行，等待下次拼接 */
+    }
+  }
+}
+
+// 流结束后 flush 残余 buffer
+if (isR1 && ndjsonBuffer.trim()) {
+  try {
+    const obj = JSON.parse(ndjsonBuffer.trim()) as { r?: string; c?: string };
+    if (obj.r) reasoningContent += obj.r;
+    if (obj.c) content += obj.c;
+  } catch { /* ignore */ }
+}
+```
+
+**不变量：** 只有 `split('\n')` 后 **完整行** 才 `JSON.parse`；残片永远留在 `ndjsonBuffer`，杜绝「半个 JSON 被丢弃」。
+
+**2. 双 SSE 并行架构（主流 vs 标题流）**
+
+```typescript
+// send() — 新会话首条消息
+const wasNewChat = !chatIdRef.current;
+// ...
+if (wasNewChat && needsGeneratedTitle) {
+  doSend(messages, (resolvedChatId) => {
+    void updateChatTitle(messages, resolvedChatId); // 回调里启动第二条 SSE
+  });
+  return;
+}
+doSend(messages);
+if (needsGeneratedTitle) {
+  updateChatTitle(messages, chatIdRef.current); // 已有 chatId 时并行
+}
+```
+
+| 维度 | 主流 `doSend` | 标题流 `updateChatTitle` |
+|------|---------------|--------------------------|
+| 写 UI | `streamingId` + `UPDATE_MESSAGE` | **不写** messageList |
+| Abort | `stopRef` + `controller.abort()` | **无** Abort（隐患点） |
+| chatId 来源 | `X-Chat-Id` 响应头 | 参数传入 `resolvedChatId` |
+| NDJSON | 解析 `r` + `c` | 只取 `c` 拼 title |
+
+**关键设计：** 标题流 **不占用 `streamingId`**，避免 UI 把标题当成 assistant 消息渲染；但 **`stopRef` 共用** 是隐患——用户点「停止」会 abort 主流，标题流仍可能在后台跑完并 `fetch('/api/chat/update')`。
+
+**3. 切会话竞态防护（破 Q5）**
+
+```typescript
+useEffect(() => {
+  if (chatIdRef.current === selectedChat?.id) return;
+  chatIdRef.current = selectedChat?.id || '';
+  stopRef.current = true; // 打断主流
+}, [selectedChat]);
+```
+
+**缺口：** `updateChatTitle` 未检查 `chatIdRef` 是否在流期间被切换。生产级修法：
+
+```typescript
+async function updateChatTitle(messages: Message[], chatId: string) {
+  const targetChatId = chatId; // 捕获快照
+  // ... 读完 title 流 ...
+  if (chatIdRef.current !== targetChatId) return; // 会话已切换，丢弃标题写回
+  await fetch('/api/chat/update', { body: JSON.stringify({ id: targetChatId, title }) });
+}
+```
+
+**4. stale closure 与 NDJSON 无关但常连环考**
+
+```typescript
+// ❌ 当前实现
+const messages = messageList.concat([message]);
+doSend(messages);
+
+// ✅ 推荐：ref 镜像或函数式更新
+const messages = messageListRef.current.concat([message]);
+```
+
+NDJSON 解析再正确，若 `messages` 少了上一轮 assistant，模型上下文也会错——**传输层与状态层要分开论证**。
+
+### ③ 满分话术
+
+> **面试官：** r1 双通道流你们怎么解析？新对话标题怎么生成？
+
+**答：**
+
+r1 后端把 `reasoning_content` 和 `content` 拆成 NDJSON 行 `{r}`/`{c}` 推送。前端用 **行缓冲状态机**：`ndjsonBuffer` 累加 chunk，`split('\n')` 后完整行才 `JSON.parse`，最后一行残片留到下一轮，流结束再 flush，解决 TCP 半包粘包。
+
+新对话首条消息时，主流 `doSend` 负责回答用户，标题由 `updateChatTitle` **第二条 SSE** 并行生成——它不走 `streamingId`，只读 `c` 字段拼标题后调 `/api/chat/update`。我会强调两个工程点：① 标题流应加 **chatId 快照校验**，防止切会话后把旧标题写到新会话；② `stopRef` 目前只 abort 主流，标题流如需一致体验应共享 `AbortSignal` 或在写回前校验 `chatIdRef.current`。
+
+连发丢消息是 **stale closure** 问题，和 NDJSON 无关——用 `messageListRef` 或发前从 reducer 拉最新列表，保证发给后端的 history 完整。
+
+---
+
+## 【秋招必考手撕题】EventEmitter 发布订阅（原生实现）
+
+> 今日为 **API 实现日**（Day 17，奇数日）。EventEmitter 是 Node 事件模型、前端 EventBus、SSE 客户端封装的共同底座；大厂常要求手写并追问 **once、off、内存泄漏、错误传播**。
+
+### 题目
+
+实现一个类型安全的 `EventEmitter`，支持：
+
+```typescript
+type EventMap = Record<string, unknown[]>;
+
+class EventEmitter<Events extends EventMap = EventMap> {
+  on<K extends keyof Events>(event: K, listener: (...args: Events[K]) => void): this;
+  once<K extends keyof Events>(event: K, listener: (...args: Events[K]) => void): this;
+  off<K extends keyof Events>(event: K, listener: (...args: Events[K]) => void): this;
+  emit<K extends keyof Events>(event: K, ...args: Events[K]): boolean;
+  removeAllListeners(event?: keyof Events): this;
+}
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+type Listener = (...args: unknown[]) => void;
+
+interface ListenerRecord {
+  listener: Listener;
+  once: boolean;
+}
+
+class EventEmitter<Events extends Record<string, unknown[]> = Record<string, unknown[]>> {
+  private listeners = new Map<keyof Events, ListenerRecord[]>();
+
+  on<K extends keyof Events>(
+    event: K,
+    listener: (...args: Events[K]) => void,
+  ): this {
+    this.addListener(event, listener, false);
+    return this;
+  }
+
+  once<K extends keyof Events>(
+    event: K,
+    listener: (...args: Events[K]) => void,
+  ): this {
+    this.addListener(event, listener, true);
+    return this;
+  }
+
+  off<K extends keyof Events>(
+    event: K,
+    listener: (...args: Events[K]) => void,
+  ): this {
+    const bucket = this.listeners.get(event);
+    if (!bucket) return this;
+    const idx = bucket.findIndex((r) => r.listener === listener);
+    if (idx !== -1) bucket.splice(idx, 1);
+    if (bucket.length === 0) this.listeners.delete(event);
+    return this;
+  }
+
+  emit<K extends keyof Events>(event: K, ...args: Events[K]): boolean {
+    const bucket = this.listeners.get(event);
+    if (!bucket || bucket.length === 0) return false;
+
+    // 拷贝一份，防止 once 回调里 off 导致遍历错乱
+    const snapshot = [...bucket];
+    for (const record of snapshot) {
+      try {
+        record.listener(...args);
+      } catch (err) {
+        // Node 行为：'error' 事件若无监听则抛出；此处简化为 console.error
+        if (event === 'error') throw err;
+        console.error(err);
+      }
+      if (record.once) this.off(event, record.listener as (...args: Events[K]) => void);
+    }
+    return true;
+  }
+
+  removeAllListeners(event?: keyof Events): this {
+    if (event === undefined) {
+      this.listeners.clear();
+    } else {
+      this.listeners.delete(event);
+    }
+    return this;
+  }
+
+  private addListener<K extends keyof Events>(
+    event: K,
+    listener: (...args: Events[K]) => void,
+    once: boolean,
+  ): void {
+    const bucket = this.listeners.get(event) ?? [];
+    // 去重：同一 listener 不重复注册
+    if (!bucket.some((r) => r.listener === listener)) {
+      bucket.push({ listener: listener as Listener, once });
+      this.listeners.set(event, bucket);
+    }
+  }
+}
+
+// --- 用法示例：SSE 流封装 ---
+type ChatEvents = {
+  token: [string];
+  reasoning: [string];
+  done: [];
+  error: [Error];
+};
+
+function streamChat(emitter: EventEmitter<ChatEvents>, body: unknown): () => void {
+  const controller = new AbortController();
+
+  void (async () => {
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const { r, c } = JSON.parse(line) as { r?: string; c?: string };
+          if (r) emitter.emit('reasoning', r);
+          if (c) emitter.emit('token', c);
+        }
+      }
+      emitter.emit('done');
+    } catch (e) {
+      emitter.emit('error', e instanceof Error ? e : new Error(String(e)));
+    }
+  })();
+
+  return () => controller.abort(); // 取消订阅 + 断流
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| `emit` 时 `off` 当前 listener | 遍历 **快照副本**，避免 splice 漏调 |
+| `once` 回调里再次 `once` 同一函数 | 去重逻辑防止双注册；快照保证本次仍执行 |
+| 无监听者 `emit` | 返回 `false`；`error` 事件特殊：应 throw |
+| `removeAllListeners()` 不传参 | 清空整个 Map，防内存泄漏 |
+| listener 抛错 | 不阻断其余 listener；`error` 事件向上抛 |
+
+### 时空复杂度
+
+- **`on` / `off`**：O(n)，n 为同一事件监听者数量（通常很小）
+- **`emit`**：O(n)，遍历快照调用
+- **空间**：O(总监听者数)；组件卸载必须 `off` 或 `removeAllListeners`
+
+### 与 AI 对话项目的关联
+
+把 `ChatInput.doSend` 里的 `while(read)` 抽成 `EventEmitter<ChatEvents>`，UI 层 `on('token')` 更新 reducer，`on('done')` 清 `streamingId`——**解析逻辑与 React 状态解耦**，多组件（侧边栏预览、浮窗）可共享同一流而不重复 parse NDJSON。
+
+**口述模板：** Map 存事件桶 → `emit` 走快照防并发修改 → `once` 执行后 `off` → 强调组件 `useEffect` cleanup 里 `off` 防泄漏 → 挂钩 SSE 流封装。
+
+---
+
