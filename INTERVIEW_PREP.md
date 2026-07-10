@@ -7488,3 +7488,344 @@ function streamChat(emitter: EventEmitter<ChatEvents>, body: unknown): () => voi
 
 ---
 
+### 📅 2026-07-10（Day 18）
+
+---
+
+## 【前端核心八股】虚拟列表（Virtual Scrolling）：动态高度、测量缓存与 React 集成
+
+### 核心简述
+
+长列表（聊天消息、Feed 流、表格万行）若全量挂载 DOM，会触发三重灾难：**初始布局 O(n)**、**滚动时重排连锁**、**React Reconciliation O(n)**。虚拟列表的核心思想是：**只渲染视口内 + overscan 缓冲区的项**，用 `translateY` 定位，容器 `height = Σ itemHeight`。
+
+**固定高度 vs 动态高度：**
+
+| 模式 | 实现 | 优点 | 缺点 |
+|------|------|------|------|
+| **固定高度** | `estimateSize: () => 48` | 计算简单，滚动条稳定 | 多行文本/图片会错位 |
+| **动态高度** | `measureElement` + ResizeObserver | 适配 Markdown、图片 | 测量抖动、滚动锚定难 |
+
+**TanStack Virtual 关键 API：**
+
+```typescript
+const virtualizer = useVirtualizer({
+  count: items.length,
+  getScrollElement: () => parentRef.current,
+  estimateSize: (index) => estimates[index] ?? 180, // 初估
+  overscan: 6, // 视口外预渲染条数，平衡白屏 vs 内存
+  measureElement: (el) => el.getBoundingClientRect().height, // 实测回写
+});
+```
+
+**滚动锚定（Scroll Anchoring）问题：** 流式追加内容时，若用户在中间位置阅读，新消息插入底部会导致 `scrollTop` 相对漂移。浏览器有 CSS `overflow-anchor: auto`，但虚拟列表需手动：**记录 anchor index + offset**，或在「钉底模式」下才 `scrollToIndex`。
+
+**与 React 18 Concurrent 的交叉点：** 虚拟项应用 `memo` 包裹；`streamingId` 变化时只 re-render 正在流式的那一行，避免 `messageList.map` 全量 diff。
+
+### 面试满分作答示例
+
+> **面试官：** 聊天页 500 条消息卡顿，你怎么优化？
+
+**答（分层）：**
+
+1. **架构层**：引入 `@tanstack/react-virtual`，`count = messageList.length`，视口只挂 ~15 个 `MessageItem`；`overscan: 6` 预渲染上下各 6 条，快速滚动减少白屏。
+2. **高度层**：消息高度不固定（Markdown 代码块、附件），不能写死 80px。用 `ref={virtualizer.measureElement}` 让库在 mount 后测量真实高度并缓存到 `itemSizeCache`；`estimateSize: () => 180` 作初估减少首帧跳动。
+3. **更新层**：流式 token 到达时 `UPDATE_MESSAGE` 会改变最后一条高度 → 触发 `measureElement` 重测。若每 token 都测，主线程热点在 **layout**。优化：**流式期间冻结测量**，用 `estimateSize` + 定时 `requestAnimationFrame` 批量 remeasure；或流结束后再 `scrollToIndex` 一次校准。
+4. **React 层**：`MessageItem` 用 `memo`，props 比较 `message.id + message.content.length`（流式时 content 变，无法完全 memo，但历史消息可跳过）；`SyntaxHighlighter` 是重组件，流式结束后再高亮（deferred highlight）。
+5. **兜底**：超过 2000 条考虑 **分页加载** 或 **会话归档**，虚拟列表解决的是 DOM 上限，不解决内存里 `messageList` 数组本身。
+
+**追问：虚拟列表 + 自动滚到底部怎么做？**
+
+答：维护 `userScrolled` 状态——`distanceFromBottom > 100px` 视为用户上滑阅读，暂停 auto-scroll；`< 50px` 恢复钉底。`streamingId` 存在且 `!userScrolled` 时 `scrollToIndex(last, { align: 'end' })`。切会话时 `setUserScrolled(false)` + `rAF(scrollToBottom)`。
+
+---
+
+## 【Agent 与 AI 前沿】Streaming Function Calling：增量 JSON 解析与工具执行时序
+
+### 核心概念
+
+传统 Tool Calling 等模型 **完整输出** `tool_calls` JSON 再执行——首 token 到工具执行延迟 = 整段 JSON 生成时间。OpenAI / Anthropic 的 **Streaming Tool Use** 允许模型边生成边推送 `tool_call` delta，前端/编排层可 **提前 partial parse**，甚至在参数未闭合时预取 schema 字段。
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant O as Orchestrator
+    participant LLM as LLM Stream
+    participant T as Tool Executor
+
+    U->>O: "查北京天气并发邮件"
+    O->>LLM: messages + tools schema
+    loop SSE chunks
+        LLM-->>O: delta: tool_call.name = "get_weather"
+        O->>O: 识别工具名，预热连接
+        LLM-->>O: delta: arguments.city = "北京"
+        O->>O: partial JSON 可解析 city
+        LLM-->>O: finish_reason: tool_calls
+    end
+    O->>T: execute(get_weather, { city: "北京" })
+    T-->>O: { temp: 32 }
+    O->>LLM: tool result message
+    LLM-->>O: 最终自然语言回复
+```
+
+### TypeScript：增量 tool_call 聚合器
+
+```typescript
+type ToolCallDelta = {
+  index: number;
+  id?: string;
+  type?: 'function';
+  function?: { name?: string; arguments?: string };
+};
+
+type AggregatedToolCall = {
+  id: string;
+  name: string;
+  argumentsJson: string;
+};
+
+class StreamingToolCallAggregator {
+  private buckets = new Map<number, AggregatedToolCall>();
+
+  push(delta: ToolCallDelta): AggregatedToolCall[] {
+    const bucket = this.buckets.get(delta.index) ?? {
+      id: '',
+      name: '',
+      argumentsJson: '',
+    };
+    if (delta.id) bucket.id = delta.id;
+    if (delta.function?.name) bucket.name += delta.function.name;
+    if (delta.function?.arguments) bucket.argumentsJson += delta.function.arguments;
+    this.buckets.set(delta.index, bucket);
+    return [...this.buckets.values()];
+  }
+
+  /** 尝试解析已完成参数的 tool call（arguments 是合法 JSON） */
+  getReady(): Array<{ id: string; name: string; args: Record<string, unknown> }> {
+    const ready: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    for (const b of this.buckets.values()) {
+      if (!b.name || !b.argumentsJson) continue;
+      try {
+        const args = JSON.parse(b.argumentsJson) as Record<string, unknown>;
+        ready.push({ id: b.id, name: b.name, args });
+      } catch {
+        /* arguments 尚未闭合，继续等 chunk */
+      }
+    }
+    return ready;
+  }
+}
+```
+
+### 编排层三原则（大厂 Agent 工程口径）
+
+1. **幂等执行**：同一 `tool_call.id` 重试不能重复扣费/发邮件——用 id 做 dedup key。
+2. **并行 vs 串行**：无依赖的 tool（查天气 + 查股价）可 `Promise.all`；有依赖（先 search 再 summarize）必须 DAG 拓扑序。
+3. **人机回环**：高风险 tool（delete、payment）在 `arguments` parse 完成后、执行前插 **HITL 确认 gate**——Streaming 只是更快拿到参数，不跳过安全闸。
+
+### 与前端 AI 对话的关联
+
+若 Chat 产品接入 Agent，SSE 帧除 `content` delta 外还有 `tool_calls` delta。前端可：
+- 用 `StreamingToolCallAggregator` 在 UI 展示「正在调用 get_weather…」；
+- 工具结果以 `role: tool` 消息插入 `messageList`，再走一轮流式 assistant——**状态机从「纯文本流」升级为「多阶段流」**。
+
+---
+
+## 【AI 智能对话项目·面试深挖】虚拟滚动 + 流式钉底：长会话列表的性能与体验平衡
+
+### ① 面试官连环陷阱
+
+> **Q1：** 你们消息列表怎么扛 500+ 条不卡？  
+> **Q2：** 用了虚拟列表，流式打字时滚动条为什么乱跳？  
+> **Q3：** `estimateSize: () => 180` 准吗？Markdown 代码块撑开后会怎样？  
+> **Q4：** 用户上滑看历史，新 token 来了你还滚吗？怎么判断「用户在读」？  
+> **Q5：** 切会话时消息从 API 拉取，虚拟列表高度从 0 突变，体验怎么兜底？
+
+### ② 核心破题方案（对照 `MessageList.tsx` 真实实现）
+
+**架构现状：**
+
+```typescript
+// MessageList.tsx — 虚拟滚动核心
+const rowVirtualizer = useVirtualizer({
+  count: messageList.length,
+  getScrollElement: () => containerRef.current,
+  estimateSize: () => 180,
+  overscan: 6,
+});
+
+// 钉底 + 用户打断
+const [userScrolled, setUserScrolled] = useState(false);
+const handleScroll = () => {
+  const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+  if (distanceFromBottom > 100) setUserScrolled(true);
+  else if (distanceFromBottom < 50) setUserScrolled(false);
+};
+
+useEffect(() => {
+  if (streamingId && !userScrolled) scrollToBottom();
+}, [streamingId, userScrolled, scrollToBottom]);
+```
+
+| 陷阱点 | 根因 | 破题 |
+|--------|------|------|
+| 流式乱跳 | 每条 token `UPDATE_MESSAGE` → Markdown 重排 → `measureElement` 变高 → `getTotalSize` 变 → scroll 锚点漂移 | 流式期间降低 remeasure 频率；或仅 `scrollToIndex(last)` 在 `rAF` 中合并 |
+| 初估 180 偏差 | 短消息空白大，长代码块被裁切 | 按 `role` 分桶 estimate；历史消息实测后写 `sizeCache[index]` |
+| 上滑仍被拉底 | 没区分用户意图 | `userScrolled` 双阈值（>100 停、<50 恢复），可加「回到底部」浮钮 |
+| 切会话空白 | `fetchMessageList` 异步，count 先 0 | `selectedChat` 变化时 `setUserScrolled(false)` + `rAF(scrollToBottom)`（项目已实现） |
+| 虚拟项 key | `message.id` 稳定 | 重新生成若换 id 会 remount，丢折叠态；应用稳定 id 或 state 提升 |
+
+**进阶优化（面试加分，不必全做）：**
+
+```typescript
+// 流式行：节流 remeasure，避免每 token layout
+const streamingIndex = messageList.findIndex((m) => m.id === streamingId);
+const estimateSize = useCallback(
+  (index: number) => {
+    if (index === streamingIndex) return sizeCache.get(index) ?? 220;
+    return sizeCache.get(index) ?? 180;
+  },
+  [streamingIndex, sizeCache],
+);
+
+// MessageItem memo：非流式行 content 不变则跳过
+const MemoMessageItem = memo(MessageItem, (prev, next) => {
+  if (next.streamingId === next.message.id) return false; // 流式行始终更新
+  return (
+    prev.message.id === next.message.id &&
+    prev.message.content === next.message.content &&
+    prev.message.reasoningContent === next.message.reasoningContent
+  );
+});
+```
+
+### ③ 满分话术
+
+> **面试官：** 长列表 + 流式输出，你们怎么保证性能？
+
+**答：**
+
+消息列表用 **`@tanstack/react-virtual`**，500 条只挂载视口 ~15 个 `MessageItem`，`overscan: 6` 抗快速滑动白屏。高度不固定，每条挂 `measureElement` 实测 Markdown 渲染后的真实高度，初估 `180px` 减少首帧跳动。
+
+体验上最难的是 **流式钉底与用户阅读冲突**。我用 `userScrolled` 双阈值：距底 >100px 认为用户上滑看历史，暂停 auto-scroll；<50px 恢复钉底。`streamingId` 存在且未打断时才 `scrollToIndex(last, { align: 'end' })`。切会话时强制 `setUserScrolled(false)` 并 `requestAnimationFrame` 滚到底，避免虚拟列表 count 从 0 跳变时的空白感。
+
+性能热点在流式阶段：每 token `UPDATE_MESSAGE` 触发 `ReactMarkdown` 全量 parse。我的优化方向是 **历史消息 memo 跳过 reconcile**、流式行 **节流 remeasure**、流结束后才对代码块做 `SyntaxHighlighter`。若面试官追问极端场景，我会补 **分页拉历史**（向上滚动加载）和 **sizeCache 持久化**，但当前 MVP 虚拟滚动已解决 DOM 上限。
+
+---
+
+## 【秋招必考手撕题】LeetCode 53 · 最大子数组和（Kadane 算法）
+
+> 今日为 **LeetCode 中等日**（Day 18，偶数日）。53 是动态规划经典入门，考察「局部最优 → 全局最优」思维，与 **token 预算最大有效片段** 问题同构。
+
+### 题目
+
+给定整数数组 `nums`，找**连续**子数组（至少 1 个元素）使其和最大，返回该最大值。
+
+```typescript
+// 示例
+maxSubArray([-2, 1, -3, 4, -1, 2, 1, -5, 4]); // 6  → [4,-1,2,1]
+maxSubArray([1]);                               // 1
+maxSubArray([5, 4, -1, 7, 8]);                  // 23 → 整段
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+/** Kadane：维护「以 i 结尾的最大和」 */
+function maxSubArray(nums: number[]): number {
+  if (nums.length === 0) return 0; // 题设保证 ≥1，防御性写法
+
+  let maxEndingHere = nums[0]!;
+  let maxSoFar = nums[0]!;
+
+  for (let i = 1; i < nums.length; i++) {
+    const x = nums[i]!;
+    // 要么接上上一段，要么从 x 重新开始
+    maxEndingHere = Math.max(x, maxEndingHere + x);
+    maxSoFar = Math.max(maxSoFar, maxEndingHere);
+  }
+  return maxSoFar;
+}
+
+/** 变种：返回最大子数组的起止下标（面试常追） */
+function maxSubArrayWithIndices(nums: number[]): {
+  max: number;
+  start: number;
+  end: number;
+} {
+  let maxEndingHere = nums[0]!;
+  let maxSoFar = nums[0]!;
+  let start = 0;
+  let end = 0;
+  let tempStart = 0;
+
+  for (let i = 1; i < nums.length; i++) {
+    const x = nums[i]!;
+    if (maxEndingHere + x < x) {
+      maxEndingHere = x;
+      tempStart = i;
+    } else {
+      maxEndingHere += x;
+    }
+    if (maxEndingHere > maxSoFar) {
+      maxSoFar = maxEndingHere;
+      start = tempStart;
+      end = i;
+    }
+  }
+  return { max: maxSoFar, start, end };
+}
+
+/** 分治法 O(n log n)（追问时用，不如 Kadane 常数优） */
+function maxSubArrayDivide(nums: number[], lo: number, hi: number): number {
+  if (lo === hi) return nums[lo]!;
+  const mid = (lo + hi) >> 1;
+  const leftMax = maxSubArrayDivide(nums, lo, mid);
+  const rightMax = maxSubArrayDivide(nums, mid + 1, hi);
+
+  let leftCross = -Infinity;
+  let sum = 0;
+  for (let i = mid; i >= lo; i--) {
+    sum += nums[i]!;
+    leftCross = Math.max(leftCross, sum);
+  }
+  let rightCross = -Infinity;
+  sum = 0;
+  for (let i = mid + 1; i <= hi; i++) {
+    sum += nums[i]!;
+    rightCross = Math.max(rightCross, sum);
+  }
+  return Math.max(leftMax, rightMax, leftCross + rightCross);
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| 全负数 `[-3,-1,-2]` | Kadane 仍正确，返回最大单元素 `-1` |
+| 单元素 `[5]` | 循环不执行，返回 `5` |
+| 含 0 `[−2,0,−1]` | `maxEndingHere` 可选 0 段，注意定义「至少 1 元素」 |
+| 空数组 | 题设不含；防御返回 0 或抛错 |
+| 整数溢出 | JS 安全整数内无感；其他语言用 `long` |
+
+### 时空复杂度
+
+- **Kadane**：时间 O(n)，空间 O(1) — 最优解。
+- **分治**：时间 O(n log n)，空间 O(log n) 递归栈。
+
+### DP 状态转移口述
+
+```
+dp[i] = 以 nums[i] 结尾的最大子数组和
+dp[i] = max(nums[i], dp[i-1] + nums[i])
+答案 = max(dp[0..n-1])
+```
+
+### 与 AI 对话项目的关联
+
+`cropChatMessagesForApi` 从尾部向前累加 token 直到超预算——若把「每条消息的 information gain」建模为权重，**在 token 预算 B 内选连续消息段使总 gain 最大**可变形为带约束 Kadane。更贴近工程的是：**滑动窗口求「和 ≤ B 的最长连续段」**（LeetCode 209 变种），与 Context 截断直接挂钩。
+
+**口述模板：** 先写 Kadane 双变量 `maxEndingHere / maxSoFar` → 解释「负数前缀必丢弃」→ 追问下标用 `tempStart` 追踪 → 分治作备胎 → 挂钩 **token 预算内最长有效对话窗口**。
+
+---
+
