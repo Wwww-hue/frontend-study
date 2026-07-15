@@ -7829,3 +7829,347 @@ dp[i] = max(nums[i], dp[i-1] + nums[i])
 
 ---
 
+### 📅 2026-07-15（Day 19）
+
+---
+
+## 【前端核心八股】React Error Boundary：同步渲染崩溃隔离与异步错误边界
+
+### 核心简述
+
+React 组件树中任意子组件 **render / 生命周期 / 子组件构造函数** 抛错，默认会导致整棵子树 unmount、白屏。Error Boundary（类组件 `componentDidCatch` + `getDerivedStateFromError`）在 **不卸载兄弟节点** 的前提下捕获错误并渲染降级 UI。
+
+**能捕获 vs 不能捕获：**
+
+| 能捕获 | 不能捕获 |
+|--------|----------|
+| 子组件 render 抛错 | 事件处理器内 `throw`（onClick） |
+| 生命周期 / constructor | `setTimeout` / `Promise.then` 异步回调 |
+| 子树中 Error Boundary 以下的错误 | 自身 Boundary 的 render 错误 |
+| React 18 SSR `onError` 边界（框架层） | `window.onerror` 未进入 React 树的错误 |
+
+**React 19 方向：** `react-error-boundary` 包封装 hooks 友好 API；Server Component 错误走 `error.tsx` 文件约定（Next.js App Router），与 Client Error Boundary 分工。
+
+**与 AI 流式对话的交叉点：** `ReactMarkdown` + `SyntaxHighlighter` 解析畸形内容、LaTeX 插件抛错、第三方高亮语言不支持——若未包 Boundary，**一条消息的 render 崩溃会拖垮整个 MessageList**。工程上应在 `MessageItem` 外层包 `<ErrorBoundary fallback={<BrokenMessage />}>`，并上报 `errorInfo.componentStack`。
+
+```typescript
+import React, { Component, type ErrorInfo, type ReactNode } from 'react';
+
+type Props = { children: ReactNode; fallback: ReactNode; onError?: (e: Error, info: ErrorInfo) => void };
+type State = { hasError: boolean };
+
+class MessageErrorBoundary extends Component<Props, State> {
+  state: State = { hasError: false };
+
+  static getDerivedStateFromError(): State {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    this.props.onError?.(error, info);
+    // 上报 Sentry：scope.setContext('messageId', id)
+  }
+
+  render(): ReactNode {
+    return this.state.hasError ? this.props.fallback : this.props.children;
+  }
+}
+```
+
+**异步错误补位：** 事件 / Promise / SSE 解析应用 `try/catch` + `toast`；全局 `unhandledrejection` 监听兜底；**不要用 Boundary 替代异步 catch**——面试官最爱在这挖坑。
+
+### 面试满分作答示例
+
+> **面试官：** 流式 Markdown 渲染时组件崩溃了怎么办？
+
+**答：**
+
+我分三层防御：
+
+1. **预防**：`ReactMarkdown` 不启用危险插件（`rehype-raw`）；`SyntaxHighlighter` 对未知 `language-xxx` fallback 到 `text`；LaTeX 用 `remark-math` + `rehype-katex` 且沙箱渲染，避免手写 `dangerouslySetInnerHTML`。
+2. **隔离**：每条 `MessageItem` 外包 Error Boundary，崩溃只替换该条为「消息渲染失败，点击重试」，列表与其他会话不受影响——符合 **故障域最小化**。
+3. **观测**：`componentDidCatch` 上报 Sentry，附带 `message.id`、`model`、`contentLength`；SSE 读流层单独 `try/catch`，`JSON.parse` 失败走 ndjson 缓冲而非 throw 到 React。
+
+**追问：onClick 里抛错 Boundary 能接住吗？**
+
+不能。事件处理器在 React 调度栈之外，必须 `try/catch`。我们项目 `handleCopy`、`resend` 都对 `fetch` 做了 catch，流式 `reader.read()` 区分 `AbortError` 与普通错误，避免误报。
+
+**追问：Error Boundary 和 Suspense 区别？**
+
+Boundary 处理 **已发生的错误** → 降级 UI；Suspense 处理 **未就绪的异步**（lazy、use）→ fallback 占位。流式场景可 Suspense 延迟加载重组件（代码高亮），Boundary 兜底解析异常——职责正交。
+
+---
+
+## 【Agent 与 AI 前沿】Agent Observability：链路追踪、Span 与生产排障
+
+### 核心概念
+
+Agent 系统比传统 CRUD 难排障：**一次用户请求 = 多轮 LLM 调用 + 工具执行 + 检索 + 重试**，失败可能发生在 token 截断、tool JSON 半包、权限、超时任意环节。Observability 三支柱：**Logs、Metrics、Traces**；Agent 场景核心是 **Trace（分布式链路）**。
+
+```mermaid
+flowchart TB
+    subgraph Trace["Trace: chat-abc-123"]
+        S1["Span: router.intent"]
+        S2["Span: llm.stream #1"]
+        S3["Span: tool.get_weather"]
+        S4["Span: llm.stream #2"]
+    end
+    S1 --> S2
+    S2 --> S3
+    S3 --> S4
+```
+
+**OpenTelemetry 语义（前端/全栈口径）：**
+
+| 字段 | 含义 | Agent 示例 |
+|------|------|------------|
+| `trace_id` | 一次端到端请求 | 用户发送「查天气」 |
+| `span_id` | 子步骤 | 单次 `fetch /api/chat` |
+| `parent_span_id` | 嵌套关系 | tool 执行挂在 LLM span 下 |
+| `attributes` | 维度标签 | `model=gpt-4o`, `tokens_in=1200` |
+| `events` | 时间点事件 | `tool_call.parsed`, `first_token` |
+
+### TypeScript：轻量 Trace 上下文（面试手写级）
+
+```typescript
+type Span = {
+  name: string;
+  traceId: string;
+  spanId: string;
+  parentId?: string;
+  startMs: number;
+  endMs?: number;
+  attributes: Record<string, string | number | boolean>;
+  status: 'ok' | 'error';
+};
+
+class AgentTracer {
+  private spans: Span[] = [];
+
+  startSpan(
+    name: string,
+    traceId: string,
+    parentId?: string,
+    attrs: Span['attributes'] = {},
+  ): string {
+    const spanId = crypto.randomUUID();
+    this.spans.push({
+      name,
+      traceId,
+      spanId,
+      parentId,
+      startMs: performance.now(),
+      attributes: attrs,
+      status: 'ok',
+    });
+    return spanId;
+  }
+
+  endSpan(spanId: string, status: Span['status'] = 'ok'): void {
+    const s = this.spans.find((x) => x.spanId === spanId);
+    if (s) {
+      s.endMs = performance.now();
+      s.status = status;
+    }
+  }
+
+  export(): Span[] {
+    return [...this.spans];
+  }
+}
+
+/** 编排层用法：一次 Agent 回合 */
+async function runAgentTurn(userText: string, tracer: AgentTracer, traceId: string) {
+  const root = tracer.startSpan('agent.turn', traceId, undefined, { input_len: userText.length });
+  try {
+    const llmSpan = tracer.startSpan('llm.stream', traceId, root, { model: 'gpt-4o' });
+    // ... await streamChat()
+    tracer.endSpan(llmSpan);
+    // tool span 同理
+  } catch {
+    tracer.endSpan(root, 'error');
+    throw;
+  }
+  tracer.endSpan(root);
+}
+```
+
+### 大厂 Agent 可观测性检查清单
+
+1. **首 token 延迟（TTFT）**：`first_token` event 到请求开始的差值——用户体验核心指标。
+2. **Tool 成功率 / P99 延迟**：按 `tool_name` 分桶，发现慢查询或第三方 API 抖动。
+3. **Token 预算审计**：每次 LLM span 记录 `tokens_in/out`，对齐成本与 `cropChatMessagesForApi` 裁剪率。
+4. **Prompt/Response 采样存储**：LangSmith / 自研只存 hash + 采样 1%，满足合规又不爆存储。
+5. **前端关联**：`X-Trace-Id` 响应头写入 Sentry breadcrumb，用户点「反馈」时带上 trace_id，后端一键还原全链路。
+
+### 与 AI 对话项目的关联
+
+当前 `ChatInput.doSend` 仅有 `console.error`，生产应：`fetch` 请求头带 `traceparent`（W3C），`reader.read` 循环记录 `chunk_count`、`aborted`；`updateChatTitle` 与主回复并行时是 **第二条独立 trace** 还是 **child span**——Day 17 竞态题在可观测性上的答案是：**同一 trace 下两个 sibling span，用 span 结束顺序诊断标题覆盖**。
+
+---
+
+## 【AI 智能对话项目·面试深挖】DeepSeek R1 双流推理 + 重新生成一致性
+
+### ① 面试官连环陷阱
+
+> **Q1：** R1 模型返回和普通 GPT 流有什么不同？你怎么解析？  
+> **Q2：** `reasoningContent` 和 `content` 同时在涨，UI 怎么布局才不晕？  
+> **Q3：** 推理块流式时展开、结束自动折叠——用户正在看推理时被你们强行收起？  
+> **Q4：** 用户点「停止」后立刻「重新生成」，为什么有时报删除失败？  
+> **Q5：** `resend` 用 `messageList` 快照发请求，和 reducer 里最新状态会不会不一致？
+
+### ② 核心破题方案（对照 `ChatInput.tsx` + `MessageList.tsx`）
+
+**R1 双流协议（项目真实实现）：**
+
+```typescript
+// ChatInput.tsx — NDJSON 行协议：r=推理，c=正文
+if (isR1) {
+  ndjsonBuffer += chunk;
+  const lines = ndjsonBuffer.split('\n');
+  ndjsonBuffer = lines.pop() ?? '';
+  for (const line of lines) {
+    const obj = JSON.parse(trimmed) as { r?: string; c?: string };
+    if (obj.r) reasoningContent += obj.r;
+    if (obj.c) content += obj.c;
+  }
+}
+dispatch({
+  type: ActionType.UPDATE_MESSAGE,
+  message: { ...responseMessage, content, reasoningContent },
+});
+```
+
+| 陷阱点 | 根因 | 破题 |
+|--------|------|------|
+| 半行 JSON 报错 | TCP chunk 切断 JSON | `ndjsonBuffer` 粘包；`catch` 忽略不完整行 |
+| 推理+正文抢布局 | 两条独立增量 | `<details>` 推理块 + 下方 Markdown 正文；流式光标只加在 `content` |
+| 自动折叠冒犯用户 | `streamingHere` 结束即 `setReasoningOpen(false)` | 仅在「从未手动 toggle」时自动收；加 `userToggledRef` |
+| 停止后空 assistant 残留 | 中断时已有空消息 | `aborted && !content && !reasoningContent` → `REMOVE_MESSAGE` |
+| 重新生成删库失败 | 临时 uuid 未 `POST /api/message` | `deleteMessage` 失败仍 `REMOVE_MESSAGE` 本地，警告日志后继续 `doSend` |
+| resend 快照过期 | `const messages = [...messageList]` 闭包 | `resend` 应用 `dispatch` 后再从 reducer 取最新，或 `doSend` 内读 ref |
+
+**推理块 UX（`MessageList.tsx`）：**
+
+```typescript
+const [reasoningOpen, setReasoningOpen] = useState(streamingHere);
+useEffect(() => {
+  if (streamingHere) setReasoningOpen(true);
+}, [streamingHere]);
+useEffect(() => {
+  if (prevStreamingRef.current && !streamingHere) {
+    setReasoningOpen(false); // 可优化：尊重用户 manual toggle
+  }
+  prevStreamingRef.current = streamingHere;
+}, [streamingHere]);
+```
+
+**重新生成链路：**
+
+```typescript
+async function resend() {
+  const messages = [...messageList];
+  if (messages.at(-1)?.role === 'assistant') {
+    await deleteMessage(messages.at(-1)!.id); // 失败不阻断
+    dispatch({ type: ActionType.REMOVE_MESSAGE, message: messages.at(-1)! });
+    messages.pop();
+    doSend(messages);
+  }
+}
+```
+
+### ③ 满分话术
+
+> **面试官：** DeepSeek R1 的推理链你们怎么接、怎么展示？
+
+**答：**
+
+后端把 R1 流转成 **NDJSON 行**，每行 `{"r":"..."}` 或 `{"c":"..."}` 分别追加推理与正文。前端 `TextDecoder` 读 chunk 后入 `ndjsonBuffer`，按 `\n` 切行，末行不完整留缓冲，避免 `JSON.parse` 抛到 React 层。
+
+UI 上推理块用 `<details open={reasoningOpen}>` 与正文 Markdown 分区——用户先看「思考中…」占位，有 `reasoningContent` 后 `whitespace-pre-wrap` 直出，不走 Markdown 避免格式干扰。流式时强制展开；结束后收起到 summary，减少正文阅读干扰。光标 `▍` 只拼在 `content` 末尾，避免推理区闪烁。
+
+**重新生成**我会删最后一条 assistant：先调 `deleteMessage` 清 DB，失败则 warn 但仍清本地——因为中断生成的临时 id 可能从未落库。然后 `doSend` 用删后的 messages 重发，保证 user/assistant 交替合法。若面试官追问竞态，我会补 **version 字段** 或 **requestId**，旧流 `AbortController` 作废，防止双 span 写同一消息。
+
+---
+
+## 【秋招必考手撕题】手写 `Function.prototype.bind`（含 `new` 场景）
+
+> 今日为 **前端核心 API 日**（Day 19，奇数日）。`bind` 考察 `this` 绑定、柯里化参数合并、构造函数场景下 `new` 优先级，大厂常作 Promise 后的第二题。
+
+### 题目
+
+实现 `myBind(context, ...partialArgs)`，行为与原生 `bind` 一致：
+
+1. 返回的函数永久绑定 `context`（非 `new` 调用时）。
+2. 支持预设参数，调用时再追加。
+3. 若用 `new` 调用绑定后的函数，`this` 指向新实例，**忽略** bind 的 `context`。
+
+```typescript
+function greet(greeting: string, punct: string): string {
+  return `${greeting} ${(this as { name: string }).name}${punct}`;
+}
+const fn = myBind(greet, { name: 'Alice' }, 'Hello');
+fn(',!'); // "Hello Alice,!"
+
+function Person(this: { age: number }, age: number) {
+  this.age = age;
+}
+const BoundPerson = myBind(Person, { age: 0 });
+const p = new BoundPerson(25);
+// p instanceof Person === true, p.age === 25
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+type AnyFn = (...args: unknown[]) => unknown;
+
+function myBind<F extends AnyFn>(
+  fn: F,
+  thisArg: unknown,
+  ...partialArgs: unknown[]
+): F & { prototype: F extends { prototype: infer P } ? P : unknown } {
+  const bound = function (this: unknown, ...laterArgs: unknown[]) {
+    // new 调用：this 是 bound 创建的新对象，且通常 instanceof bound
+    const isNew = new.target !== undefined;
+    const context = isNew ? this : thisArg;
+    return fn.apply(context, [...partialArgs, ...laterArgs]);
+  } as F & { prototype: F extends { prototype: infer P } ? P : unknown };
+
+  // 维护原型链，保障 new BoundPerson() instanceof Person
+  if (typeof fn === 'function' && (fn as AnyFn).prototype) {
+    bound.prototype = Object.create((fn as AnyFn).prototype) as object;
+    (bound.prototype as { constructor: unknown }).constructor = bound;
+  }
+
+  return bound;
+}
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| `bind(fn, null)` | 非严格模式下 `null/undefined` 被替换为全局对象；严格模式保持原样——面试说明「按 strict 实现，传 `null` 即 `null`」 |
+| 无 `partialArgs` | `...partialArgs` 为空数组即可 |
+| 箭头函数 | 箭头函数无 `prototype`，不挂原型链；且箭头函数不能 `new` |
+| `bind` 后再 `bind` | 原生以第一次 bind 的 this 为准；简化实现可不支持二次 bind |
+| 构造函数返回对象 | 若 `fn` 返回非空对象，`new` 结果以返回值为准——进阶可 `const result = fn.apply(...); return typeof result === 'object' && result ? result : context` |
+
+### 时空复杂度
+
+- 时间：每次调用 O(1) 外加参数展开 O(k)。
+- 空间：闭包持有 `fn`、`thisArg`、`partialArgs`，O(p)。
+
+### 原理口述
+
+原生 `bind` 本质是 **硬绑定 this** + **偏函数应用**。`new` 时引擎创建新对象并将 `new.target` 设为构造函数，绑定函数内部的 `this` 已是新实例，故不能再强行改成 `thisArg`。维护 `bound.prototype → fn.prototype` 链条，是为满足 `instanceof` 语义。
+
+### 与 AI 对话项目的关联
+
+`ChatInput` 里 `doSend(messages, onResolvedChatId?)` 若写成 `const bound = doSend.bind(null, messages)` 会在异步回调里固化 messages 快照——这正是 **重新生成 stale closure** 的反面教材。工程上应用 **参数传入** 或 **ref 读最新 state**，而非随意 `bind` 缓存列表。
+
+**口述模板：** 写 `function` 非箭头返回闭包 → `new.target` 分支 → `apply` 合并参数 → `Object.create` 挂原型 → 提一嘴箭头函数/strict/null 边界。
+
+---
+
