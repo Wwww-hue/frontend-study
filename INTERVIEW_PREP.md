@@ -8173,3 +8173,408 @@ function myBind<F extends AnyFn>(
 
 ---
 
+### 📅 2026-07-16（Day 20）
+
+---
+
+## 【前端核心八股】AsyncIterator / Generator 与 ReadableStream：流式 I/O 的协议层抽象
+
+### 核心简述
+
+现代浏览器把 **流式数据** 抽象成两套互补 API：
+
+| 层次 | API | 典型场景 |
+|------|-----|----------|
+| 字节流 | `ReadableStream` + `getReader()` | `fetch` body、SSE、`Response.body` |
+| 异步迭代 | `AsyncIterable` / `AsyncIterator` + `for await...of` | Node 18+、`openai` SDK、`async function*` |
+
+**关系：** WHATWG Streams 规范规定 `ReadableStream` 在支持 `Symbol.asyncIterator` 的环境下可直接 `for await (const chunk of stream)`；`getReader().read()` 则是 **手动 pull** 模式——两者语义等价，前者是语法糖。
+
+**Generator 与 AsyncGenerator：**
+
+```typescript
+// 同步 Generator：惰性序列，yield 暂停函数栈
+function* range(n: number): Generator<number> {
+  for (let i = 0; i < n; i++) yield i;
+}
+
+// AsyncGenerator：每个 yield 可 await，适合分页拉取
+async function* paginate<T>(
+  fetchPage: (cursor: string | null) => Promise<{ items: T[]; next: string | null }>,
+): AsyncGenerator<T> {
+  let cursor: string | null = null;
+  do {
+    const page = await fetchPage(cursor);
+    for (const item of page.items) yield item;
+    cursor = page.next;
+  } while (cursor);
+}
+```
+
+**ReadableStream 消费三模式（面试必背）：**
+
+```typescript
+/** 模式 A：Reader 手动 read —— 项目 ChatInput 真实用法 */
+async function consumeWithReader(body: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let acc = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    acc += decoder.decode(value, { stream: true });
+  }
+  acc += decoder.decode(); // flush
+  return acc;
+}
+
+/** 模式 B：AsyncIterator —— OpenAI SDK / Node 风格 */
+async function consumeWithAsyncIter(
+  stream: ReadableStream<Uint8Array>,
+): Promise<string> {
+  const decoder = new TextDecoder();
+  let acc = '';
+  for await (const chunk of stream) {
+    acc += decoder.decode(chunk, { stream: true });
+  }
+  acc += decoder.decode();
+  return acc;
+}
+
+/** 模式 C：TransformStream 管道 —— NDJSON 行切分 */
+function ndjsonLineSplitter(): TransformStream<Uint8Array, string> {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  return new TransformStream({
+    transform(chunk, controller) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const t = line.trim();
+        if (t) controller.enqueue(t);
+      }
+    },
+    flush(controller) {
+      const tail = buffer.trim();
+      if (tail) controller.enqueue(tail);
+    },
+  });
+}
+```
+
+**背压（Backpressure）：** `reader.read()` 每次只拉一块，TCP 窗口与 JS 堆不会无限膨胀；若用 `response.text()` 一次性读完，长流会 **阻塞主线程 + 内存峰值**。AI 对话必须用 pull 模式 + 增量 dispatch。
+
+**Generator 与协程：** `async function*` 本质是 **可暂停的 Promise 链**；V8 将其编译为 state machine（类似 Fiber 链表节点），`yield` 保存局部变量到堆闭包。与 React Fiber 的「可中断渲染」是同一思想在不同层的落地。
+
+### 面试满分作答示例
+
+> **面试官：** 你们 SSE 流式为什么用 `reader.read()` 循环，不用 `await response.text()`？
+
+**答：**
+
+`text()` 会把整个 body 缓冲到内存，流式优势归零。我们 `getReader()` 逐 chunk 解码，每块 dispatch 到 `UPDATE_MESSAGE`，用户看到打字机效果；同时主线程单次 JS 执行时间可控，配合 `stopRef` + `AbortController` 可随时中断。
+
+**追问：和 AsyncGenerator 比呢？**
+
+语义等价。OpenAI Node SDK 的 `for await (const chunk of completion)` 底层也是 stream；浏览器端 `fetch.body` 同样支持 async iteration。我们选 reader 是因为要 **在循环内检查 stopRef**、区分 R1 的 NDJSON 粘包——逻辑集中在一处。
+
+**追问：NDJSON 半行 JSON 怎么处理？**
+
+不在 reader 层解决，而在 **应用层 buffer**：`ndjsonBuffer += chunk; split('\n'); pop 末行留缓冲`。这是 Generator/Stream 管道里「不完整 token」问题的通用解法——类似 TCP 粘包，上层协议自己定边界。
+
+**追问：TransformStream 能优化吗？**
+
+可以。`body.pipeThrough(ndjsonLineSplitter()).pipeThrough(jsonParser())` 把字节→行→对象拆成管道，React 层只消费对象流。代价是调试链变长；中小项目 reader 循环足够，大厂会抽成可测试的 pure transform。
+
+---
+
+## 【Agent 与 AI 前沿】Semantic Caching：相似问句缓存与 Agent 成本治理
+
+### 核心概念
+
+传统 HTTP 缓存靠 **URL 精确匹配**；LLM 场景用户换说法问同一件事——「北京天气」vs「查一下北京今天气温」——字节不同、语义相同。**Semantic Cache** 用 Embedding 向量近似匹配，命中则 **跳过 LLM 推理**，降 latency 与 token 成本。
+
+```mermaid
+flowchart LR
+    Q[用户 Query] --> E1[Embedding]
+    E1 --> VS[(Vector Store)]
+    VS -->|cosine > τ| HIT[返回缓存 Answer]
+    VS -->|miss| LLM[完整 Agent 链路]
+    LLM --> E2[Embedding Query+Answer]
+    E2 --> VS
+```
+
+### 架构分层
+
+| 层级 | 缓存对象 | 键 | 典型 TTL |
+|------|----------|-----|----------|
+| L1 Exact | 完整 prompt hash | SHA256(messages) | 分钟级 |
+| L2 Semantic | 用户末条 utterance | embedding vector | 小时~天 |
+| L3 Tool | 工具调用结果 | tool_name + args hash | 按数据新鲜度 |
+| L4 RAG Chunk | 检索片段 | chunk_id + doc_version | 文档变更失效 |
+
+### TypeScript：轻量 Semantic Cache（面试手写级）
+
+```typescript
+type CacheEntry = {
+  queryEmbedding: Float32Array;
+  queryText: string;
+  answer: string;
+  createdAt: number;
+  metadata: Record<string, string>;
+};
+
+function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i]! * b[i]!;
+    na += a[i]! * a[i]!;
+    nb += b[i]! * b[i]!;
+  }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-8);
+}
+
+class SemanticCache {
+  private entries: CacheEntry[] = [];
+  constructor(
+    private readonly threshold: number = 0.92,
+    private readonly maxEntries: number = 500,
+    private readonly ttlMs: number = 3600_000,
+  ) {}
+
+  async lookup(
+    query: string,
+    embed: (text: string) => Promise<Float32Array>,
+  ): Promise<{ hit: true; answer: string } | { hit: false }> {
+    const now = Date.now();
+    this.entries = this.entries.filter((e) => now - e.createdAt < this.ttlMs);
+
+    const qVec = await embed(query);
+    let best = -1;
+    let bestIdx = -1;
+    for (let i = 0; i < this.entries.length; i++) {
+      const sim = cosineSimilarity(qVec, this.entries[i]!.queryEmbedding);
+      if (sim > best) {
+        best = sim;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0 && best >= this.threshold) {
+      return { hit: true, answer: this.entries[bestIdx]!.answer };
+    }
+    return { hit: false };
+  }
+
+  async store(
+    query: string,
+    answer: string,
+    embed: (text: string) => Promise<Float32Array>,
+    metadata: Record<string, string> = {},
+  ): Promise<void> {
+    if (this.entries.length >= this.maxEntries) {
+      this.entries.shift(); // FIFO 淘汰；生产可用 LRU
+    }
+    this.entries.push({
+      queryEmbedding: await embed(query),
+      queryText: query,
+      answer,
+      createdAt: Date.now(),
+      metadata,
+    });
+  }
+}
+```
+
+### 生产陷阱与治理
+
+1. **阈值 τ 权衡**：过高 miss 多；过低「张冠李戴」——医疗/金融应 **禁用 semantic cache** 或 τ≥0.97 + 人工审核。
+2. **上下文敏感**：同一问句在不同对话上下文答案应不同——缓存键必须包含 `system_prompt_hash` 或 **最近 K 轮摘要 hash**。
+3. **流式命中**：缓存的是完整 answer 时，前端仍应 **模拟 chunk 流**（`async function*` 按字 yield），否则 UX 从打字机变「秒出 walls of text」。
+4. **Tool 结果缓存**：`get_weather(city=北京)` 可缓存 10min；`run_sql` 绝不缓存。
+5. **失效策略**：文档 RAG 源更新 →  bump `doc_version` 清 L3/L4；模型切换 → 全量 invalidate。
+
+### 与 AI 对话项目的关联
+
+当前项目每次 `/api/chat` 都打满 LLM。优化路径：在 `route.ts` 的 `mapMessagesForApi` 之后、 `cropChatMessagesForApi` 之前，对 **末条 user 消息**（经 `userMessageToModelContent` 展开后）做 L1 exact hash；未命中再 embedding 查 L2。注意带附件消息 embedding 的是 **userText 部分**，而非 50K token 全文——否则 cache key 不稳定。
+
+---
+
+## 【AI 智能对话项目·面试深挖】send() stale closure、系统 Prompt 漏发与双轨 Payload 全链路
+
+### ① 面试官连环陷阱
+
+> **Q1：** 新会话首条消息，`send()` 里 `messageList.concat([message])` 可靠吗？  
+> **Q2：** 你在 `dispatch` 加了 system 消息，为什么 API 请求里可能没有它？  
+> **Q3：** 带附件时 DB 存什么、模型看什么、UI 显示什么？  
+> **Q4：** `cropChatMessagesForApi` 在客户端还是服务端跑？裁剪的是哪份 content？  
+> **Q5：** 标题生成 `updateChatTitle` 和主回复并行，两条 `/api/chat` 会不会互相污染 context？
+
+### ② 核心破题方案（对照 `ChatInput.tsx` + `route.ts` + `userMessagePayload.ts`）
+
+**陷阱 1：stale closure（项目真实代码）：**
+
+```typescript
+// ChatInput.tsx — send()
+dispatch({ type: ActionType.ADD_MESSAGE, message }); // 用户消息
+if (wasNewChat && defaultSystemPrompt) {
+  dispatch({ type: ActionType.ADD_MESSAGE, message: systemMessage }); // 系统消息
+}
+const messages = messageList.concat([message]); // ⚠️ messageList 仍是 render 快照！
+doSend(messages);
+```
+
+| 问题 | 根因 | 破题 |
+|------|------|------|
+| system 消息未进请求 | `messageList` 闭包不含刚 dispatch 的 system | 本地构造 `const outbound = [...messageList, message]; if (systemMessage) outbound.unshift(systemMessage)` |
+| 连续快速发送丢消息 | 同上，前一条 user 可能不在 snapshot | `useRef<Message[]>` 镜像 reducer，或 reducer 返回 `getState()` |
+| 附件消息 token 估算偏差 | UI 存 `__CGPT_USER_FILE_V1__` 前缀 JSON | 服务端 `userMessageToModelContent` 展开后再 `estimateTokens` |
+
+**双轨 Payload 全链路：**
+
+```typescript
+// 1. 客户端构建 —— 存储格式（紧凑）
+finalContent = buildUserMessageWithFiles({ files, userText: content });
+// → "__CGPT_USER_FILE_V1__" + JSON.stringify({ v:2, files, userText })
+
+// 2. 服务端 map —— 模型输入（展开）
+function mapMessagesForApi(messages: any[]) {
+  return messages.map((m) => ({
+    role: m.role,
+    content: m.role === 'user' ? userMessageToModelContent(m.content) : m.content,
+  }));
+}
+
+// 3. 裁剪 —— 对展开后的 API 消息
+const { messages: fitMessages, cropped } = cropChatMessagesForApi(reorderedMessages, model);
+```
+
+**UI 展示轨：**
+
+```typescript
+// MessageList 侧
+const { visibleText, attachment } = parseUserMessageForDisplay(content);
+// 用户只见 userText + 附件文件名 chip，不见 50K 文件正文
+```
+
+**标题生成并行陷阱：**
+
+```typescript
+if (wasNewChat && needsGeneratedTitle) {
+  doSend(messages, (resolvedChatId) => {
+    void updateChatTitle(messages, resolvedChatId); // 第二条 SSE
+  });
+}
+```
+
+`updateChatTitle` 额外 append 一条「生成标题」伪 user 消息进 `messages`——**不会写入 DB**（无 messageId），但会消耗 LLM token。破题：独立轻量模型 / `max_tokens: 20` / 与主 trace 分 span（Day 19 Observability）。
+
+**新会话 chatId 时序：**
+
+```typescript
+const wasNewChat = !chatIdRef.current;
+// message.chatId 可能仍是 ""
+// 后端 prisma.chat.create → response header X-Chat-Id
+const resolvedChatId = response.headers.get('X-Chat-Id') || chatIdRef.current;
+chatIdRef.current = resolvedChatId;
+```
+
+前端在 **响应头** 才拿到真实 id——首条消息落库时后端已 create chat；前端 `selectedChat` 需同步更新，否则侧边栏选中态漂移。
+
+### ③ 满分话术
+
+> **面试官：** 带附件的用户消息怎么存、怎么发给模型？
+
+**答：**
+
+我设计了 **双轨存储**：DB 和 React state 里存带前缀的 V2 JSON（`__CGPT_USER_FILE_V1__`），体积可控且版本可演进（V1 单文件兼容）。UI 层 `parseUserMessageForDisplay` 只展示 `userText` 和附件名列表；真正调模型时在 **服务端** `userMessageToModelContent` 展开成「以下是 N 个附件…」的 prompt，避免前端泄露大段文件到 DevTools，也保证裁剪针对的是 **模型实际看到的 token**。
+
+**追问：send 里 system prompt 会不会丢？**
+
+会，这是经典 stale closure：`dispatch` 异步批处理，`messageList.concat` 读的是当前 render 快照。修法是不依赖 state 快照，在 `send` 内用局部变量拼好 `outboundMessages` 再传给 `doSend`；或 `useReducer` 的 `dispatch` 改为返回 next state。我在面试中会主动指出这个 bug，展示 code review 能力。
+
+**追问：裁剪在前端还是后端？**
+
+只在 **Next.js API route** 做 `cropChatMessagesForApi`——安全边界必须在服务端，否则用户改请求体绕过窗口限制。客户端 `fitMultipleAttachmentsToBudget` 是 **上传前** 的 50K 附件预算，与会话 history 裁剪是两层不同预算。
+
+---
+
+## 【秋招必考手撕题】LeetCode 560 · 和为 K 的子数组（前缀和 + HashMap）
+
+> 今日为 **LeetCode 中等日**（Day 20，偶数日）。前缀和 + 哈希表是子数组计数类题的母题，大厂常作 DP/双指针后的 follow-up。
+
+### 题目
+
+给定整数数组 `nums` 和整数 `k`，统计 **连续** 子数组之和等于 `k` 的个数。
+
+```typescript
+// 输入: nums = [1, 1, 1], k = 2  → 输出: 2  ([1,1] 两处)
+// 输入: nums = [1, 2, 3], k = 3  → 输出: 2  ([1,2], [3])
+function subarraySum(nums: number[], k: number): number;
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+function subarraySum(nums: number[], k: number): number {
+  const freq = new Map<number, number>();
+  freq.set(0, 1); // 空前缀：prefix[j] - k = 0 → 整段 [0..j] 和为 k
+
+  let prefix = 0;
+  let count = 0;
+
+  for (const x of nums) {
+    prefix += x;
+    // 若存在 prefix - k，说明中间某前缀到当前子数组和为 k
+    count += freq.get(prefix - k) ?? 0;
+    freq.set(prefix, (freq.get(prefix) ?? 0) + 1);
+  }
+
+  return count;
+}
+```
+
+### 思路图解
+
+```
+nums:     [ 1,  2,  3,  2,  -1]
+prefix:     1   3   6   8    7
+
+求和 [2,3] = 5：当前 prefix=6，找 prefix-k = 6-5 = 1 出现过 1 次 → +1
+核心：count += freq[prefix - k]，再 freq[prefix]++
+```
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| `nums` 为空 | 循环不执行，返回 0 |
+| 含负数 | 前缀和不再单调，**不能** 滑动窗口，必须 HashMap |
+| `k = 0` | 统计和为 0 的子数组；`freq.set(0,1)` 初始化不可省 |
+| 大数组溢出 | `prefix` 用 number；极端场景提示 BigInt（一般面试不要求） |
+| 重复前缀值 | Map 存 **出现次数** 而非布尔 |
+
+### 时空复杂度
+
+- 时间：O(n)，单次遍历 + Map O(1) 均摊。
+- 空间：O(n)，最坏 distinct 前缀个数。
+
+### 变体举一反三
+
+| 变体 | 思路 |
+|------|------|
+| 和 ≥ k 的最长子数组 | 单调队列 + 前缀和（或二分） |
+| 二维矩阵和为 k | 压缩行：固定上下边界，列方向前缀和 + Map |
+| 连续子数组乘积小于 k | 双指针（正整数） |
+| 和可被 k 整除 | `(prefix % k + k) % k` 同余 HashMap |
+
+### 与 AI 对话项目的关联
+
+`cropChatMessagesForApi` 从尾部向前累加 token 直到超预算——是 **贪心选后缀**；若面试官问「有多少段子数组 token 和恰好为 budget」，就回到本题：前缀和 + Map 计数。附件 FIFO 分配 `remaining -= fit.approxTokens` 则是 **顺序贪心**，不是子数组问题——对比说明两种窗口治理策略。
+
+**口述模板：** 定义 `prefix[i]` → 子数组 `[j+1..i]` 和 = `prefix[i] - prefix[j]` → 令差为 k → 统计 `prefix[j] = prefix[i] - k` 出现次数 → Map 存频次 → 初始化 `{0:1}` 处理从头开始的子数组。
+
+---
+
