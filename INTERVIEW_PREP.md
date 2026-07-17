@@ -8578,3 +8578,414 @@ prefix:     1   3   6   8    7
 
 ---
 
+### 📅 2026-07-17（Day 21）
+
+---
+
+## 【前端核心八股】React Fiber 双缓冲（Alternate）与 Render / Commit 两阶段
+
+### 核心简述
+
+React 16+ 把渲染拆成 **可中断的 Render 阶段** 与 **不可中断的 Commit 阶段**，底层靠 Fiber 节点上的 **双缓冲链表** 实现「草稿 ↔ 正式」切换。
+
+| 概念 | 含义 |
+|------|------|
+| Fiber | 每个 React 元素对应一个工作单元，含 `type`、`props`、`stateNode`、`child/sibling/return` 指针 |
+| `current` 树 | 屏幕上已提交的 Fiber 树（用户可见） |
+| `workInProgress` 树 | 正在构建的草稿树，根节点 = `current.alternate` |
+| `alternate` | 同一逻辑节点在两棵树间的互相引用，形成 ping-pong 双缓冲 |
+| Render | `beginWork` → `completeWork`，构建 WIP 树，**可被打断**（Time Slicing） |
+| Commit | `commitRoot`，一次性把 WIP 提交到 DOM，**不可打断** |
+
+**为什么需要双缓冲？**
+
+- 旧架构 Stack Reconciler 递归同步更新，长任务阻塞主线程 → 掉帧。
+- Fiber + 双缓冲：Render 在 WIP 上增量构建，Commit 前用户仍看 `current`；提交后 `root.current = finishedWork`，两树角色互换，无需整树拷贝。
+
+**Commit 三子阶段（面试必背）：**
+
+```
+beforeMutation  → 读 DOM 快照（getSnapshotBeforeUpdate）、调度 useLayoutEffect 清理
+mutation        → 真实 DOM 增删改（insertBefore、updateProperties）
+layout          → 读已变更 DOM（useLayoutEffect）、触发 useLayoutEffect 回调
+                → 浏览器 paint 后异步 flush useEffect
+```
+
+**Lane 优先级（React 18 补充）：** 不同更新源映射到不同 `lanes` bitmask（SyncLane、InputContinuousLane、DefaultLane、TransitionLane…），`scheduleUpdateOnFiber` 选最高优先级 lane 驱动 Render——Transition 更新可被更高优先级输入打断。
+
+### 面试满分作答示例
+
+> **面试官：** Fiber 双缓冲是怎么工作的？和 Vue 的虚拟 DOM 有什么本质区别？
+
+**答：**
+
+React 每个 Fiber 节点通过 `alternate` 指针维护两棵树的映射：`current` 是已展示树，`workInProgress` 是本次更新的草稿。Render 阶段从 `workInProgress` 根出发做 Diff，在 WIP 上标记 `Placement`、`Update`、`Deletion` 等 flags，但 **不碰真实 DOM**。只有 Commit 阶段才批量执行 DOM 操作，保证用户不会看到半棵树的中间态。
+
+和 Vue 3 的本质差异在于 **更新模型**：Vue 基于 Proxy 依赖追踪，组件级精准触发；React 默认从触发更新的 Fiber 向下 re-render，靠 `memo`/`useMemo` 剪枝。Fiber 的价值是 **把递归变成链表遍历 + 可中断调度**，为 Concurrent Features（`startTransition`、`Suspense`、`useDeferredValue`）提供底座。
+
+**追问：为什么 Commit 不能打断？**
+
+因为 Mutation 阶段 DOM 已处于不一致中间态——若被打断，其他代码读 DOM 会得到脏数据。Layout 阶段紧接 Mutation 同步执行，保证 `useLayoutEffect` 在浏览器 paint 前读到最终布局。Effect 则故意异步，避免阻塞绘制。
+
+**追问：`useLayoutEffect` 和 `useEffect` 区别？**
+
+`useLayoutEffect` 在 Commit 的 layout 子阶段同步跑，会阻塞 paint，适合测量 DOM、同步改样式防闪烁。`useEffect` 调度到 paint 之后，不阻塞视觉更新。AI 对话项目里 **流式 Markdown 高度测量** 若用 `useLayoutEffect` 钉底，能在首帧 paint 前修正 scrollTop，减少抖动；普通埋点放 `useEffect`。
+
+---
+
+## 【Agent 与 AI 前沿】Evals 与 LLM-as-Judge：Agent 质量评估体系
+
+### 核心概念
+
+生产级 Agent 不能靠「感觉能用」上线，需要 **可复现的 Eval 流水线** 度量：回答正确率、工具调用准确率、幻觉率、延迟与成本。
+
+```mermaid
+flowchart LR
+  A[Golden Dataset] --> B[Agent Runner]
+  B --> C[Trajectory Log]
+  C --> D{Evaluators}
+  D --> E[Rule-based: JSON Schema / Regex]
+  D --> F[LLM-as-Judge:  rubric 打分]
+  D --> G[Human Review Sample]
+  E & F & G --> H[Dashboard + Regression Gate]
+  H -->|fail| I[Block Deploy]
+  H -->|pass| J[Canary Release]
+```
+
+### 三层 Eval 架构（TypeScript 建模）
+
+```typescript
+/** 单条评测用例 */
+interface EvalCase {
+  id: string;
+  input: string;
+  /** 期望工具链（可选） */
+  expectedToolCalls?: Array<{ name: string; args: Record<string, unknown> }>;
+  /** 参考答案 / rubric */
+  referenceAnswer?: string;
+  tags: Array<'rag' | 'tool' | 'safety' | 'multi-turn'>;
+}
+
+/** 轨迹：Agent 一次运行的完整记录 */
+interface AgentTrajectory {
+  caseId: string;
+  finalAnswer: string;
+  toolCalls: Array<{ name: string; args: unknown; result: unknown; latencyMs: number }>;
+  tokenUsage: { prompt: number; completion: number };
+  latencyMs: number;
+}
+
+/** Evaluator 插件接口 */
+interface Evaluator {
+  name: string;
+  evaluate(traj: AgentTrajectory, golden: EvalCase): Promise<EvalScore>;
+}
+
+interface EvalScore {
+  passed: boolean;
+  score: number; // 0~1
+  reason: string;
+}
+
+/** 规则 Evaluator：工具名 + 参数 Schema */
+class ToolCallExactMatch implements Evaluator {
+  name = 'tool-call-exact';
+
+  async evaluate(traj: AgentTrajectory, golden: EvalCase): Promise<EvalScore> {
+    const expected = golden.expectedToolCalls ?? [];
+    const actual = traj.toolCalls.map((t) => ({ name: t.name, args: t.args }));
+    const passed =
+      expected.length === actual.length &&
+      expected.every(
+        (e, i) => e.name === actual[i]?.name && deepEqual(e.args, actual[i]?.args),
+      );
+    return { passed, score: passed ? 1 : 0, reason: passed ? 'ok' : 'tool mismatch' };
+  }
+}
+
+/** LLM-as-Judge：rubric 打分（生产常用 GPT-4 作 judge，被测模型可更小） */
+async function llmAsJudge(
+  client: OpenAI,
+  rubric: string,
+  question: string,
+  answer: string,
+  reference?: string,
+): Promise<EvalScore> {
+  const prompt = `
+你是严格评测员。Rubric: ${rubric}
+Question: ${question}
+Reference: ${reference ?? 'N/A'}
+Answer: ${answer}
+仅输出 JSON: {"score":0-10,"passed":bool,"reason":"..."}
+`.trim();
+
+  const res = await client.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages: [{ role: 'user', content: prompt }],
+    response_format: { type: 'json_object' },
+  });
+
+  const parsed = JSON.parse(res.choices[0]?.message?.content ?? '{}') as {
+    score?: number;
+    passed?: boolean;
+    reason?: string;
+  };
+  return {
+    passed: parsed.passed ?? (parsed.score ?? 0) >= 7,
+    score: (parsed.score ?? 0) / 10,
+    reason: parsed.reason ?? '',
+  };
+}
+```
+
+### 生产陷阱
+
+| 陷阱 | 治理 |
+|------|------|
+| Judge 与被测模型同源 → 偏见 | Judge 用更强/不同厂商模型；交叉验证 |
+| Golden set 过拟合 | 分层抽样 + 对抗样本（prompt injection） |
+| 非确定性导致 CI flaky | 固定 seed / 同 temperature=0；多次采样取 median |
+| 只看最终答案忽略轨迹 | 增加 **tool trajectory eval**（调错工具即 fail） |
+| Eval 成本爆炸 | 冒烟集 50 条 gate PR；全量 2000 条 nightly |
+
+### 与 AI 对话项目的关联
+
+当前 `react-llm-Chat` 无 Eval 层。演进路径：从 `/api/chat` 日志导出 `(messages, model, latency, cropped)` → 构建 golden set（常见问答 + 附件解析 + 裁剪边界）→ PR 前跑 **回归 Eval**（回答含关键事实、无 XSS payload 泄漏）。R1 双流可单独 Eval：`reasoningContent` 不应出现在最终 UI 复制文本中。
+
+---
+
+## 【AI 智能对话项目·面试深挖】tempAssistantId 与 Prisma 落库 ID 漂移、刷新后消息重载
+
+### ① 面试官连环陷阱
+
+> **Q1：** 流式开始时前端 `tempAssistantId = uuidv4()`，后端 `prisma.message.create` 也会生成新 id——两边一致吗？  
+> **Q2：** 用户流式看完回复后立即刷新页面，消息能正常显示吗？有没有丢最后几个字？  
+> **Q3：** `UPDATE_MESSAGE` 每个 chunk 都 dispatch，后端却在 `finally` 才落库——中途刷新会怎样？  
+> **Q4：** `fetchMessageList` 的 `alreadyHave` 短路逻辑会不会阻止拉取最新 assistant 消息？  
+> **Q5：** 停止生成（Abort）后，后端 `finally` 还会保存 partial content 吗？
+
+### ② 核心破题方案（对照 `ChatInput.tsx` + `route.ts` + `MessageList.tsx`）
+
+**ID 双轨漂移（项目真实代码）：**
+
+```typescript
+// ChatInput.tsx — 前端临时 ID
+const tempAssistantId = uuidv4();
+dispatch({ type: ActionType.ADD_MESSAGE, message: { id: tempAssistantId, ... } });
+
+// route.ts — 后端 finally 落库，Prisma 自动生成 id
+await prisma.message.create({
+  data: { chatId: currentChatId, role: "assistant", content: assistantReply },
+});
+// ⚠️ 响应体未把 db id 回传前端；前端 state 一直用 tempAssistantId
+```
+
+| 现象 | 根因 | 破题 |
+|------|------|------|
+| 刷新后同一条消息 id 变了 | 前端 temp vs DB cuid/uuid | 流结束后 PATCH `/api/message/sync` 或在 SSE 末帧下发 `{ messageId }` |
+| 重新生成找不到消息 | `deleteMessage(tempId)` 删的是前端 id，DB 无此记录 | 落库后回写真实 id 到 reducer |
+| React key 抖动导致 remount | id 变更 → Markdown/SyntaxHighlighter 重建 | 稳定 id 或 `key={chatId + seq}` |
+
+**落库时序 vs 刷新窗口：**
+
+```
+Timeline:
+T0  fetch /api/chat 开始
+T1  首个 chunk → dispatch UPDATE_MESSAGE（仅内存）
+T2  用户 F5 刷新                    ← 内存清空，DB 尚无 assistant 行
+T3  stream finally → prisma.create  ← 内容完整但用户已看不到流式过程
+```
+
+破题方案：
+
+1. **增量落库**：每 N chunk 或每 2s `upsert` partial content（WebSocket/Server Action）。
+2. **响应头携带 messageId**：create 前先 `prisma.message.create({ id: clientSuggestedId })` 让前后端共用同一 id（user 消息已用 `messageId` upsert，assistant 可对齐）。
+3. **刷新补偿**：`fetchMessageList` 不依赖 `alreadyHave` 短路，切换会话时 **强制 refetch** 或 SWR `revalidateOnFocus`。
+
+**`alreadyHave` 陷阱（MessageList.tsx）：**
+
+```typescript
+const alreadyHave =
+  list.length > 0 && list.every((m) => m.chatId === selectedChat.id);
+if (alreadyHave) return; // ⚠️ 流式结束后 DB 有新消息但前端不会 refetch
+```
+
+流式期间内存有 assistant；若用户在另一 Tab 操作或后端 late persist，本地缓存 stale。破题：`streamingId` 清空后 trigger refetch，或 `alreadyHave` 改为 TTL 缓存。
+
+**Abort 与 partial save：**
+
+```typescript
+// ChatInput finally
+if (aborted && !content && !reasoningContent) {
+  dispatch({ type: ActionType.REMOVE_MESSAGE, message: responseMessage });
+}
+```
+
+前端 abort 且无内容会删临时消息；后端 `finally` 仅在 `assistantReply` 非空时 create——**有部分内容时会落库**，但前端 id 仍不对齐。用户看到「半条回复」刷新后 id 漂移 + 可能 duplicate（若后续 fix 又 create 一条）。
+
+**推荐架构（面试加分）：**
+
+```typescript
+// 1. 请求时预分配 assistantMessageId
+const assistantMessageId = uuidv4();
+body: { ..., assistantMessageId }
+
+// 2. 服务端 upsert（与 user message 对称）
+await prisma.message.upsert({
+  where: { id: assistantMessageId },
+  create: { id: assistantMessageId, chatId, role: 'assistant', content: '' },
+  update: {},
+});
+
+// 3. 流式增量 update（可选）
+await prisma.message.update({
+  where: { id: assistantMessageId },
+  data: { content: assistantReply },
+});
+
+// 4. 末帧 NDJSON: {"done":true,"messageId":assistantMessageId}
+```
+
+### ③ 满分话术
+
+> **面试官：** 你们流式消息怎么保证刷新不丢？
+
+**答：**
+
+当前实现是 **前端 optimistic UI + 后端 finally 一次性落库**：流式期间内容只在 React state，Prisma 在 `ReadableStream` 的 `finally` 里 `message.create`。这意味着刷新窗口期（流未结束）会丢失进行中内容——这是 MVP 可接受的技术债。
+
+生产方案我会做 **ID 统一 + 增量持久化**：发请求前预分配 `assistantMessageId`，服务端 `upsert` 空行，每 N 个 token 或 debounce 500ms 写 partial content；流结束 mark `status: complete`。刷新后 `fetchMessageList` 从 DB 恢复，最多丢最后一个 debounce 窗口。
+
+**追问：为什么 user 消息用 upsert 而 assistant 用 create？**
+
+User 消息在请求体带 `messageId`，支持编辑重发；assistant 是服务端产生，当时用 `create` 自动生成 id，没回传前端——这是 ID 漂移根因。统一成 client-generated id 或首帧下发 server id 即可。
+
+**追问：`alreadyHave` 优化有没有副作用？**
+
+有。它假设「内存里已有该 chat 全量消息」，对流式完成后的 DB 更新、多端同步不友好。我会改成：`streamingId` 从有到无时 refetch 一次，或用 `updatedAt` 版本号比较。
+
+---
+
+## 【秋招必考手撕题】Promise.allSettled 原生实现
+
+> 今日为 **前端核心 API 日**（Day 21，奇数日）。`allSettled` 是 `Promise.all` 的「永不 reject」版，ES2020 标准，大厂常作 Promise 系列连环题第三问。
+
+### 题目
+
+实现 `promiseAllSettled`：所有 Promise  settle（fulfilled 或 rejected）后 resolve，**绝不 reject**。
+
+```typescript
+type SettledResult<T> =
+  | { status: 'fulfilled'; value: T }
+  | { status: 'rejected'; reason: unknown };
+
+function promiseAllSettled<T>(
+  iterable: Iterable<T | PromiseLike<T>>,
+): Promise<SettledResult<Awaited<T>>[]>;
+```
+
+### 完整实现（TypeScript）
+
+```typescript
+type SettledResult<T> =
+  | { status: 'fulfilled'; value: T }
+  | { status: 'rejected'; reason: unknown };
+
+function promiseAllSettled<T>(
+  iterable: Iterable<T | PromiseLike<T>>,
+): Promise<SettledResult<Awaited<T>>[]> {
+  return new Promise((resolve) => {
+    const items = Array.from(iterable);
+    const len = items.length;
+
+    if (len === 0) {
+      resolve([]);
+      return;
+    }
+
+    const results: SettledResult<Awaited<T>>[] = new Array(len);
+    let remaining = len;
+
+    const onSettle = (index: number, result: SettledResult<Awaited<T>>) => {
+      results[index] = result;
+      remaining -= 1;
+      if (remaining === 0) {
+        resolve(results);
+      }
+    };
+
+    items.forEach((item, index) => {
+      Promise.resolve(item).then(
+        (value) => {
+          onSettle(index, { status: 'fulfilled', value: value as Awaited<T> });
+        },
+        (reason) => {
+          onSettle(index, { status: 'rejected', reason });
+        },
+      );
+    });
+  });
+}
+```
+
+### 与 Promise.all / race 的对比
+
+| API | resolve 时机 | reject 时机 | 典型用途 |
+|-----|-------------|-------------|----------|
+| `all` | 全部 fulfilled | 任一 rejected | 强依赖全部成功 |
+| `race` | 第一个 settled | 第一个 rejected（若 reject 先到） | 超时竞速 |
+| `allSettled` | 全部 settled | **永不 reject** | 批量操作容错、Eval 批量跑分 |
+
+### 边界处理提示
+
+| 边界 case | 处理 |
+|-----------|------|
+| 空 iterable | 立即 `resolve([])` |
+| 非 Promise 元素 | `Promise.resolve(item)` 包装 |
+| 顺序保证 | 按 **原数组下标** 写入 `results[index]`，非完成顺序 |
+| 回调内再抛错 | `then` 第二参数捕获 reject；fulfilled 回调需 try/catch（本题无） |
+| 输入为类数组 / Iterator | 先 `Array.from` 物化 |
+
+### 时空复杂度
+
+- 时间：O(n)，所有 Promise 并行执行，总耗时 = max(单个耗时)。
+- 空间：O(n)，存结果数组。
+
+### 变体：带并发上限的 allSettled
+
+```typescript
+async function allSettledPool<T>(
+  tasks: Array<() => Promise<T>>,
+  limit: number,
+): Promise<SettledResult<T>[]> {
+  const results: SettledResult<T>[] = new Array(tasks.length);
+  let nextIndex = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIndex < tasks.length) {
+      const i = nextIndex++;
+      try {
+        const value = await tasks[i]();
+        results[i] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[i] = { status: 'rejected', reason };
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, () =>
+    worker(),
+  );
+  await Promise.all(workers);
+  return results;
+}
+```
+
+### 与 AI 对话项目的关联
+
+`ChatInput` 并行 `updateChatTitle` + 主回复两条 SSE，若用 `Promise.all` 一条失败会导致整条链 reject；治理侧应用 `allSettled` 分别记录成功/失败。附件多文件解析 `parseDocxParagraphs` / `parsePdfExtractAndDenoise` 批量上传前 Eval 也可用 allSettled 收集各文件错误而不中断其余。
+
+**口述模板：** 外层 `new Promise(resolve)` 永不 reject → `Array.from` 物化 → 计数器 `remaining` → 每项 `Promise.resolve(item).then(onFulfilled, onRejected)` → 两分支都写 `results[i]` 并 `--remaining` → 为零 resolve。强调 **顺序按 index 而非完成顺序**。
+
+---
+
